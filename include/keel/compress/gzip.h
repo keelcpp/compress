@@ -32,20 +32,25 @@ struct GzipHeader {
 };
 
 // Parses the RFC 1952 GZIP header of the first member (validating magic, CM, reserved flags, and optional FHCRC).
-[[nodiscard]] Result<GzipHeader> gzip_peek_header(ArrayRef<u8> src, Allocator* alloc = nullptr);
+[[nodiscard]] Result<GzipHeader> gzip_peek_header(ByteRef src, Allocator* alloc = nullptr);
 
 // RFC 1952 GZIP compression.
-[[nodiscard]] Array<u8> gzip_compress(ArrayRef<u8> src, const GzipOptions& opts = {});
-[[nodiscard]] inline Array<u8> gzip_compress(ArrayRef<u8> src, i32 level, Allocator* alloc = nullptr) {
+[[nodiscard]] Array<u8> gzip_compress(ByteRef src, const GzipOptions& opts = {});
+[[nodiscard]] inline Array<u8> gzip_compress(ByteRef src, i32 level, Allocator* alloc = nullptr) {
     GzipOptions opts{};
     opts.level = level;
     opts.allocator = alloc;
     return gzip_compress(src, opts);
 }
+[[nodiscard]] Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts, MutByteRef dst);
+[[nodiscard]] inline Result<usize> gzip_compress_into(ByteRef src, MutByteRef dst) {
+    return gzip_compress_into(src, GzipOptions{}, dst);
+}
 
 // RFC 1952 GZIP decompression.
 // Supports concatenated multi-member GZIP streams, optional FEXTRA/FNAME/FCOMMENT/FHCRC,
 // CRC-32 and ISIZE verification, and decompression bomb protection via opts.max_output_bytes.
-[[nodiscard]] Result<Array<u8>> gzip_decompress(ArrayRef<u8> src, const InflateOptions& opts = {});
+[[nodiscard]] Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts = {});
+[[nodiscard]] Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
 
 } // namespace keel::compress

@@ -89,8 +89,8 @@ void test_checksums() {
     XxHash64 x64(0x123456789ABCDEF0ull);
     for (usize i = 0u; i < buf.size(); i += 13u) {
         const usize n = keel::min<usize>(buf.size() - i, 13u);
-        x32.update(buf.data() + i, n);
-        x64.update(buf.data() + i, n);
+        x32.update(buf.slice(i, n));
+        x64.update(buf.slice(i, n));
     }
     TEST_CHECK(x32.finalize() == xxhash32(buf, 0x12345678u));
     TEST_CHECK(x64.finalize() == xxhash64(buf, 0x123456789ABCDEF0ull));
@@ -201,12 +201,12 @@ void test_deflate_zlib_and_streaming() {
         // Streaming InflateStream with small irregular chunks (13 bytes at a time)
         InflateStream is(fmt);
         Array<u8> is_out;
-        ErrorCode ec = ErrorCode::Ok;
-        for (usize off = 0u; off < streamed.size() && ec == ErrorCode::Ok; off += 13u) {
+        Error err = Error::ok();
+        for (usize off = 0u; off < streamed.size() && err.is_ok(); off += 13u) {
             const usize n = keel::min<usize>(streamed.size() - off, 13u);
-            ec = is.push(streamed.slice(off, n), is_out);
+            err = is.push(streamed.slice(off, n), is_out);
         }
-        TEST_CHECK(ec == ErrorCode::Ok && is.finish() == ErrorCode::Ok && is_out == big);
+        TEST_CHECK(err.is_ok() && is.finish().is_ok() && is_out == big);
     }
 
     // Streaming InflateStream byte-by-byte on multi-member GZIP with FEXTRA/FNAME/FCOMMENT/FHCRC + error checks
@@ -225,24 +225,24 @@ void test_deflate_zlib_and_streaming() {
 
         InflateStream is(StreamFormat::Gzip);
         Array<u8> out;
-        ErrorCode ec = ErrorCode::Ok;
-        for (usize i = 0u; i < gz.size() && ec == ErrorCode::Ok; ++i) {
-            ec = is.push(gz.slice(i, 1u), out);
+        Error err = Error::ok();
+        for (usize i = 0u; i < gz.size() && err.is_ok(); ++i) {
+            err = is.push(gz.slice(i, 1u), out);
         }
         Array<u8> expected_cat = p1.clone();
         expected_cat.append(p2.as_ref());
-        TEST_CHECK(ec == ErrorCode::Ok && is.finish() == ErrorCode::Ok && out == expected_cat);
+        TEST_CHECK(err.is_ok() && is.finish().is_ok() && out == expected_cat);
 
         // Truncated stream must fail on finish()
         InflateStream trunc(StreamFormat::Gzip);
         Array<u8> tout;
-        TEST_CHECK(trunc.push(gz.slice(0u, gz.size() - 3u), tout) == ErrorCode::Ok);
-        TEST_CHECK(trunc.finish() == ErrorCode::EndOfFile);
+        TEST_CHECK(trunc.push(gz.slice(0u, gz.size() - 3u), tout).is_ok());
+        TEST_CHECK(trunc.finish().code == ErrorCode::EndOfFile);
 
         // Bomb cap enforced during streaming push()
         InflateStream capped(StreamFormat::Gzip, InflateOptions{.max_output_bytes = 256u});
         Array<u8> cout;
-        TEST_CHECK(capped.push(gz, cout) == ErrorCode::OutOfRange);
+        TEST_CHECK(capped.push(gz, cout).code == ErrorCode::OutOfRange);
     }
 
     // Official BTYPE=2 vector produced by standard zlib
@@ -350,6 +350,29 @@ void test_lz4_block_and_frame() {
     auto blk_dec = lz4_decompress_block(blk);
     TEST_CHECK(blk_dec.is_ok() && *blk_dec == big);
 
+    // Zero-allocation `*_into(ByteRef, MutByteRef)` round-trips & tight-buffer OutOfRange checks
+    {
+        Array<u8> cbuf(lz4_compress_bound(big.size()));
+        Array<u8> dbuf(big.size());
+        auto cn = lz4_compress_block_into(big, cbuf);
+        TEST_CHECK(cn.is_ok() && *cn == blk.size());
+        auto dn = lz4_decompress_block_into(cbuf.slice(0u, *cn), dbuf);
+        TEST_CHECK(dn.is_ok() && *dn == big.size() && dbuf == big);
+        TEST_CHECK(lz4_compress_block_into(big, MutByteRef(cbuf).slice(0u, 16u)).error().code == ErrorCode::OutOfRange);
+        TEST_CHECK(lz4_decompress_block_into(cbuf.slice(0u, *cn), MutByteRef(dbuf).slice(0u, big.size() - 1u))
+                       .error()
+                       .code == ErrorCode::OutOfRange);
+
+        Array<u8> zcbuf(zlib_compress_bound(4096u));
+        Array<u8> zdbuf(4096u);
+        auto zcn = zlib_compress_into(big.slice(0u, 4096u), zcbuf);
+        TEST_CHECK(zcn.is_ok());
+        auto zdn = zlib_decompress_into(zcbuf.slice(0u, *zcn), zdbuf);
+        TEST_CHECK(zdn.is_ok() && *zdn == 4096u && zdbuf == big.slice(0u, 4096u));
+        TEST_CHECK(zlib_decompress_into(zcbuf.slice(0u, *zcn), MutByteRef(zdbuf).slice(0u, 100u)).error().code ==
+                   ErrorCode::OutOfRange);
+    }
+
     // LZ4 Frame across block sizes & checksum combinations
     for (Lz4BlockSize bs : {Lz4BlockSize::Max64KB, Lz4BlockSize::Max256KB, Lz4BlockSize::Max4MB}) {
         Lz4FrameOptions fopts{};
@@ -415,14 +438,41 @@ void test_zip_archive() {
     Array<u8> f2_bin(20000u);
     for (usize i = 0u; i < f2_bin.size(); ++i) f2_bin[i] = as<u8>((i * 7u) % 251u);
 
-    TEST_CHECK(zw.add_directory("dir") == ErrorCode::Ok);
+    TEST_CHECK(zw.add_directory("dir").is_ok());
     TEST_CHECK(zw.add_file("dir/hello.txt",
-                           ArrayRef<u8>(reinterpret_cast<const u8*>(f1_text.data()), f1_text.size()), 6) ==
-               ErrorCode::Ok);
-    TEST_CHECK(zw.add_file("data.bin", f2_bin.as_ref(), 0) == ErrorCode::Ok);
-    TEST_CHECK(zw.add_file("empty.txt", ArrayRef<u8>{}, 6) == ErrorCode::Ok);
+                           ByteRef(reinterpret_cast<const u8*>(f1_text.data()), f1_text.size()), 6).is_ok());
+    TEST_CHECK(zw.add_file("data.bin", f2_bin.as_ref(), 0).is_ok());
+    TEST_CHECK(zw.add_file("empty.txt", ByteRef{}, 6).is_ok());
 
     Array<u8> archive = zw.finish("keel::compress zip comment");
+
+    // Non-contiguous streaming ByteReader test (simulates FileReader on disk without contiguous_view())
+    {
+        class ChunkedReader final : public ByteReader {
+        public:
+            explicit ChunkedReader(ByteRef b) noexcept : m_b(b) {}
+            [[nodiscard]] u64 size() const noexcept override { return as<u64>(m_b.size()); }
+            [[nodiscard]] Result<usize> read_at(u64 offset, MutByteRef buf) const noexcept override {
+                if (offset >= as<u64>(m_b.size()) || buf.empty()) return usize{0u};
+                const usize off = as<usize>(offset);
+                const usize n = keel::min<usize>(buf.size(), m_b.size() - off);
+                mem_copy(buf.data(), m_b.data() + off, n);
+                return n;
+            }
+        private:
+            ByteRef m_b;
+        };
+        const ChunkedReader cr(archive);
+        auto zstream = ZipReader::open(cr);
+        TEST_CHECK(zstream.is_ok() && zstream->entry_count() == 4u);
+        if (zstream.is_ok()) {
+            auto ex_s = zstream->extract("dir/hello.txt");
+            TEST_CHECK(ex_s.is_ok() &&
+                       *ex_s == ByteRef(reinterpret_cast<const u8*>(f1_text.data()), f1_text.size()));
+            auto ex_b = zstream->extract("data.bin");
+            TEST_CHECK(ex_b.is_ok() && *ex_b == f2_bin);
+        }
+    }
     auto zr = ZipReader::open(archive);
     TEST_CHECK(zr.is_ok());
     if (zr.is_ok()) {
@@ -591,9 +641,9 @@ int main(int argc, char** argv) {
             const usize chunk = as<usize>(step.value());
             for (usize off = 0u; off < in->size(); off += chunk) {
                 const usize n = keel::min<usize>(in->size() - off, chunk);
-                if (is.push(in->slice(off, n), out) != ErrorCode::Ok) return 4;
+                if (is.push(in->slice(off, n), out).is_err()) return 4;
             }
-            if (is.finish() != ErrorCode::Ok) return 5;
+            if (is.finish().is_err()) return 5;
             return fs_write_file(StringRef(argv[5]), out.as_ref()).is_ok() ? 0 : 3;
         }
         if (cmd == "--lz4-frame-enc" && argc == 7) {
@@ -625,7 +675,7 @@ int main(int argc, char** argv) {
             auto in = fs_read_file(StringRef(argv[5]));
             if (lvl.is_err() || ename.is_err() || in.is_err()) return 2;
             ZipWriter zw;
-            if (zw.add_file(ename->as_ref(), *in, as<i32>(lvl.value())) != ErrorCode::Ok) return 4;
+            if (zw.add_file(ename->as_ref(), *in, as<i32>(lvl.value())).is_err()) return 4;
             Array<u8> out = zw.finish("keel-zip");
             return fs_write_file(StringRef(argv[2]), out.as_ref()).is_ok() ? 0 : 3;
         }

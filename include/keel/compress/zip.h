@@ -3,6 +3,7 @@
 #include "keel/array.h"
 #include "keel/compress/deflate.h"
 #include "keel/core.h"
+#include "keel/io.h"
 #include "keel/optional.h"
 #include "keel/ref.h"
 #include "keel/result.h"
@@ -48,8 +49,10 @@ public:
     ZipReader(ZipReader&&) noexcept = default;
     ZipReader& operator=(ZipReader&&) noexcept = default;
 
-    // Parses the Central Directory of `archive`. `archive` must stay alive while calling extract().
-    [[nodiscard]] static Result<ZipReader> open(ArrayRef<u8> archive, Allocator* alloc = nullptr);
+    // Parses the Central Directory of an in-memory `archive` or streaming `ByteReader` (`FileReader` / `MemoryReader`).
+    // The backing buffer or `reader` must stay alive while calling `extract()`.
+    [[nodiscard]] static Result<ZipReader> open(ByteRef archive, Allocator* alloc = nullptr);
+    [[nodiscard]] static Result<ZipReader> open(const ByteReader& reader, Allocator* alloc = nullptr);
 
     [[nodiscard]] usize entry_count() const noexcept { return m_entries.size(); }
     [[nodiscard]] const ZipEntry& entry(usize index) const noexcept { return m_entries[index]; }
@@ -61,7 +64,8 @@ public:
     [[nodiscard]] Result<Array<u8>> extract(StringRef name, const InflateOptions& opts = {}) const;
 
 private:
-    ArrayRef<u8> m_archive{};
+    ByteRef m_archive{};
+    const ByteReader* m_reader = nullptr;
     Array<ZipEntry> m_entries;
     String m_comment;
     Allocator* m_alloc = nullptr;
@@ -81,10 +85,10 @@ public:
 
     // Adds a file entry. level <= 0 stores uncompressed; level 1..9 uses Deflate
     // (automatically falling back to Store if Deflate does not shrink the payload).
-    [[nodiscard]] ErrorCode add_file(StringRef name, ArrayRef<u8> data, i32 level = 6);
+    Error add_file(StringRef name, ByteRef data, i32 level = 6);
 
     // Adds a directory entry (appends trailing '/' if not already present).
-    [[nodiscard]] ErrorCode add_directory(StringRef name);
+    Error add_directory(StringRef name);
 
     // Writes the Central Directory and EOCD record, returning the complete .zip archive.
     [[nodiscard]] Array<u8> finish(StringRef comment = {});

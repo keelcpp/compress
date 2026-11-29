@@ -1221,22 +1221,50 @@ void write_gzip_minimal_header(Array<u8>& out, i32 level) {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-Result<Array<u8>> inflate_raw(ArrayRef<u8> src, const InflateOptions& opts) {
+Result<Array<u8>> inflate_raw(ByteRef src, const InflateOptions& opts) {
     return inflate_raw_impl(src, opts, nullptr);
 }
 
-Result<Array<u8>> inflate_raw_ex(ArrayRef<u8> src, usize& consumed_out, const InflateOptions& opts) {
+Result<Array<u8>> inflate_raw_ex(ByteRef src, const InflateOptions& opts, usize& consumed_out) {
     return inflate_raw_impl(src, opts, &consumed_out);
 }
 
-Array<u8> deflate_raw(ArrayRef<u8> src, i32 level, Allocator* alloc) {
+Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    InflateOptions opts{};
+    opts.expected_size_hint = dst.size();
+    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
+    opts.allocator = scratch.allocator();
+    KEEL_TRY_ASSIGN(Array<u8> dec, inflate_raw_impl(src, opts, nullptr));
+    if (dec.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!dec.empty()) {
+        mem_copy(dst.data(), dec.data(), dec.size());
+    }
+    return dec.size();
+}
+
+Array<u8> deflate_raw(ByteRef src, i32 level, Allocator* alloc) {
     Array<u8> out(alloc);
     out.reserve((src.size() / 2u) + 32u);
     deflate_into(out, src, level);
     return out;
 }
 
-Result<Array<u8>> zlib_decompress(ArrayRef<u8> src, const InflateOptions& opts) {
+Result<usize> deflate_raw_into(ByteRef src, i32 level, MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<u8> comp = deflate_raw(src, level, scratch.allocator());
+    if (comp.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!comp.empty()) {
+        mem_copy(dst.data(), comp.data(), comp.size());
+    }
+    return comp.size();
+}
+
+Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts) {
     if (src.size() < 6u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -1271,7 +1299,23 @@ Result<Array<u8>> zlib_decompress(ArrayRef<u8> src, const InflateOptions& opts) 
     return uncompressed;
 }
 
-Array<u8> zlib_compress(ArrayRef<u8> src, i32 level, Allocator* alloc) {
+Result<usize> zlib_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    InflateOptions opts{};
+    opts.expected_size_hint = dst.size();
+    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
+    opts.allocator = scratch.allocator();
+    KEEL_TRY_ASSIGN(Array<u8> dec, zlib_decompress(src, opts));
+    if (dec.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!dec.empty()) {
+        mem_copy(dst.data(), dec.data(), dec.size());
+    }
+    return dec.size();
+}
+
+Array<u8> zlib_compress(ByteRef src, i32 level, Allocator* alloc) {
     Array<u8> out(alloc);
     out.reserve((src.size() / 2u) + 64u);
     write_zlib_header(out, level);
@@ -1283,6 +1327,18 @@ Array<u8> zlib_compress(ArrayRef<u8> src, i32 level, Allocator* alloc) {
     out.push_back(as<u8>((adler >> 8u) & 0xFFu));
     out.push_back(as<u8>(adler & 0xFFu));
     return out;
+}
+
+Result<usize> zlib_compress_into(ByteRef src, i32 level, MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<u8> comp = zlib_compress(src, level, scratch.allocator());
+    if (comp.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!comp.empty()) {
+        mem_copy(dst.data(), comp.data(), comp.size());
+    }
+    return comp.size();
 }
 
 // ---------------------------------------------------------------------------
@@ -1550,7 +1606,7 @@ ErrorCode InflateStream::emit_match(usize length, usize dist, Array<u8>& out) {
     return ErrorCode::Ok;
 }
 
-ErrorCode InflateStream::push(ArrayRef<u8> chunk, Array<u8>& out) {
+Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
     if (m_error != ErrorCode::Ok) return m_error;
 
     const u8* data = chunk.data();
@@ -1986,7 +2042,7 @@ ErrorCode InflateStream::push(ArrayRef<u8> chunk, Array<u8>& out) {
     }
 }
 
-ErrorCode InflateStream::finish() noexcept {
+Error InflateStream::finish() noexcept {
     if (m_error != ErrorCode::Ok) return m_error;
     if (!m_finished) {
         m_error = ErrorCode::EndOfFile;

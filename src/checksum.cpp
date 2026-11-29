@@ -246,7 +246,9 @@ void XxHash32::reset(u32 seed) noexcept {
     m_buf_len = 0u;
 }
 
-void XxHash32::update(const u8* data, usize len) noexcept {
+void XxHash32::update(ByteRef s) noexcept {
+    const u8* data = s.data();
+    const usize len = s.size();
     if (len == 0u || !data) return;
     m_total_len += as<u64>(len);
 
@@ -328,7 +330,9 @@ void XxHash64::reset(u64 seed) noexcept {
     m_buf_len = 0u;
 }
 
-void XxHash64::update(const u8* data, usize len) noexcept {
+void XxHash64::update(ByteRef s) noexcept {
+    const u8* data = s.data();
+    const usize len = s.size();
     if (len == 0u || !data) return;
     m_total_len += as<u64>(len);
 

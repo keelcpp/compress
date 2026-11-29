@@ -1,5 +1,6 @@
 #include "keel/compress/zip.h"
 
+#include "keel/arena.h"
 #include "keel/compress/checksum.h"
 #include "keel/memory.h"
 
@@ -73,32 +74,60 @@ bool is_safe_zip_path(StringRef path) noexcept {
 // ---------------------------------------------------------------------------
 // ZipReader
 // ---------------------------------------------------------------------------
-Result<ZipReader> ZipReader::open(ArrayRef<u8> archive, Allocator* alloc) {
-    constexpr usize kMinEocdSize = 22u;
-    if (archive.size() < kMinEocdSize) [[unlikely]] {
+Result<ZipReader> ZipReader::open(ByteRef archive, Allocator* alloc) {
+    MemoryReader mr(archive);
+    KEEL_TRY_ASSIGN(ZipReader r, open(static_cast<const ByteReader&>(mr), alloc));
+    r.m_archive = archive;
+    r.m_reader = nullptr;
+    return r;
+}
+
+Result<ZipReader> ZipReader::open(const ByteReader& reader, Allocator* alloc) {
+    const ByteRef contig = reader.contiguous_view();
+    const u64 total_file_size = reader.size();
+    constexpr u64 kMinEocdSize = 22ull;
+    if (total_file_size < kMinEocdSize) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
+    Allocator* a = alloc ? alloc : default_allocator();
+    ArenaTemp scratch = get_scratch(a);
+
+    // Read trailing <= 65557 + 76 bytes (enough for EOCD + comment + ZIP64 Locator + ZIP64 EOCD)
+    const u64 max_tail = keel::min<u64>(total_file_size, 65535ull + kMinEocdSize + 96ull);
+    const u64 tail_file_off = total_file_size - max_tail;
+    const usize tail_len = as<usize>(max_tail);
+
+    const u8* tail_ptr = nullptr;
+    if (!contig.empty()) {
+        tail_ptr = contig.data() + as<usize>(tail_file_off);
+    } else {
+        MutByteRef tail_buf = scratch.alloc_slice<u8>(tail_len);
+        KEEL_TRY(reader.read_exact(tail_file_off, tail_buf));
+        tail_ptr = tail_buf.data();
+    }
+
     // Locate EOCD scanning backwards within the trailing 64 KiB + 22 bytes
-    const usize max_back = keel::min<usize>(archive.size(), 65535u + kMinEocdSize);
-    const usize search_start = archive.size() - max_back;
-    usize eocd_pos = kInvalidIndex;
-    for (usize pos = archive.size() - kMinEocdSize;; --pos) {
-        if (load_le32(archive.data() + pos) == kSigEocd) {
-            const usize comment_len = as<usize>(load_le16(archive.data() + pos + 20u));
-            if (pos + kMinEocdSize + comment_len == archive.size()) {
-                eocd_pos = pos;
+    const usize eocd_window = as<usize>(keel::min<u64>(max_tail, 65535ull + kMinEocdSize));
+    const usize search_start = tail_len - eocd_window;
+    usize eocd_rel = kInvalidIndex;
+    for (usize pos = tail_len - as<usize>(kMinEocdSize);; --pos) {
+        if (load_le32(tail_ptr + pos) == kSigEocd) {
+            const usize comment_len = as<usize>(load_le16(tail_ptr + pos + 20u));
+            if (pos + as<usize>(kMinEocdSize) + comment_len == tail_len) {
+                eocd_rel = pos;
                 break;
             }
         }
         if (pos == search_start) break;
     }
 
-    if (eocd_pos == kInvalidIndex) [[unlikely]] {
+    if (eocd_rel == kInvalidIndex) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
 
-    const u8* eocd = archive.data() + eocd_pos;
+    const u64 eocd_abs = tail_file_off + as<u64>(eocd_rel);
+    const u8* eocd = tail_ptr + eocd_rel;
     u32 disk_num = load_le16(eocd + 4u);
     u32 cd_disk = load_le16(eocd + 6u);
     u64 disk_entries = load_le16(eocd + 8u);
@@ -111,17 +140,19 @@ Result<ZipReader> ZipReader::open(ArrayRef<u8> archive, Allocator* alloc) {
                               disk_entries == 0xFFFFu || total_entries == 0xFFFFu ||
                               cd_size == 0xFFFFFFFFu || cd_offset == 0xFFFFFFFFu);
     if (needs_zip64) {
-        if (eocd_pos < 20u) [[unlikely]] return ErrorCode::InvalidData;
-        const u8* loc = archive.data() + (eocd_pos - 20u);
+        if (eocd_abs < 20ull) [[unlikely]] return ErrorCode::InvalidData;
+        u8 loc[20]{};
+        KEEL_TRY(reader.read_exact(eocd_abs - 20ull, MutByteRef(loc, 20u)));
         if (load_le32(loc) != kSigZip64Locator) [[unlikely]] return ErrorCode::InvalidData;
         const u32 loc_disk = load_le32(loc + 4u);
         const u64 z64_off = load_le64(loc + 8u);
         const u32 total_disks = load_le32(loc + 16u);
         if (loc_disk != 0u || total_disks > 1u) [[unlikely]] return ErrorCode::NotSupported;
-        if (z64_off > as<u64>(eocd_pos - 20u) || as<u64>(eocd_pos - 20u) - z64_off < 56ull) [[unlikely]] {
+        if (z64_off > eocd_abs - 20ull || (eocd_abs - 20ull) - z64_off < 56ull) [[unlikely]] {
             return ErrorCode::InvalidData;
         }
-        const u8* z64 = archive.data() + as<usize>(z64_off);
+        u8 z64[56]{};
+        KEEL_TRY(reader.read_exact(z64_off, MutByteRef(z64, 56u)));
         if (load_le32(z64) != kSigZip64Eocd) [[unlikely]] return ErrorCode::InvalidData;
         disk_num = load_le32(z64 + 16u);
         cd_disk = load_le32(z64 + 20u);
@@ -134,32 +165,47 @@ Result<ZipReader> ZipReader::open(ArrayRef<u8> archive, Allocator* alloc) {
     if (disk_num != 0u || cd_disk != 0u || disk_entries != total_entries) [[unlikely]] {
         return ErrorCode::NotSupported;
     }
-    if (cd_offset > as<u64>(eocd_pos) || cd_size > as<u64>(eocd_pos) - cd_offset) [[unlikely]] {
+    if (cd_offset > eocd_abs || cd_size > eocd_abs - cd_offset) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
-    // Sanity cap: each central directory entry is at least 46 bytes
+    if (cd_size > as<u64>(Limits<usize>::kMax / 2u)) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
     if (total_entries > cd_size / 46ull) [[unlikely]] {
         return ErrorCode::InvalidData;
     }
 
-    Allocator* a = alloc ? alloc : default_allocator();
-    ZipReader reader;
-    reader.m_alloc = a;
-    reader.m_archive = archive;
-    reader.m_entries = Array<ZipEntry>(a);
-    reader.m_entries.reserve(as<usize>(total_entries));
-    if (comment_len > 0u) {
-        reader.m_comment = String::from(
-            StringRef(reinterpret_cast<const char*>(eocd + kMinEocdSize), as<usize>(comment_len)), a);
+    ZipReader zr;
+    zr.m_alloc = a;
+    if (!contig.empty()) {
+        zr.m_archive = contig;
+        zr.m_reader = nullptr;
     } else {
-        reader.m_comment = String(a);
+        zr.m_reader = &reader;
+    }
+    zr.m_entries = Array<ZipEntry>(a);
+    zr.m_entries.reserve(as<usize>(total_entries));
+    if (comment_len > 0u) {
+        zr.m_comment = String::from(
+            StringRef(reinterpret_cast<const char*>(eocd + as<usize>(kMinEocdSize)), as<usize>(comment_len)), a);
+    } else {
+        zr.m_comment = String(a);
     }
 
-    usize pos = as<usize>(cd_offset);
-    const usize cd_end = as<usize>(cd_offset) + as<usize>(cd_size);
+    const usize cd_len = as<usize>(cd_size);
+    const u8* cd_ptr = nullptr;
+    if (!contig.empty()) {
+        cd_ptr = contig.data() + as<usize>(cd_offset);
+    } else if (cd_len > 0u) {
+        MutByteRef cd_buf = scratch.alloc_slice<u8>(cd_len);
+        KEEL_TRY(reader.read_exact(cd_offset, cd_buf));
+        cd_ptr = cd_buf.data();
+    }
+
+    usize pos = 0u;
     for (u64 idx = 0u; idx < total_entries; ++idx) {
-        if (cd_end - pos < 46u) [[unlikely]] return ErrorCode::InvalidData;
-        const u8* hdr = archive.data() + pos;
+        if (cd_len - pos < 46u) [[unlikely]] return ErrorCode::InvalidData;
+        const u8* hdr = cd_ptr + pos;
         if (load_le32(hdr) != kSigCentralDir) [[unlikely]] return ErrorCode::InvalidData;
 
         const u16 flags = load_le16(hdr + 8u);
@@ -173,9 +219,8 @@ Result<ZipReader> ZipReader::open(ArrayRef<u8> archive, Allocator* alloc) {
         u64 local_off = load_le32(hdr + 42u);
 
         const usize rec_len = 46u + as<usize>(name_len) + as<usize>(extra_len) + as<usize>(cmt_len);
-        if (cd_end - pos < rec_len) [[unlikely]] return ErrorCode::InvalidData;
+        if (cd_len - pos < rec_len) [[unlikely]] return ErrorCode::InvalidData;
 
-        // Parse ZIP64 Extended Information Extra Field (Header ID 0x0001) when sentinel values appear
         if (uncomp_sz == 0xFFFFFFFFu || comp_sz == 0xFFFFFFFFu || local_off == 0xFFFFFFFFu) {
             const u8* extra = hdr + 46u + as<usize>(name_len);
             usize epos = 0u;
@@ -219,11 +264,11 @@ Result<ZipReader> ZipReader::open(ArrayRef<u8> archive, Allocator* alloc) {
         entry.uncompressed_size = uncomp_sz;
         entry.local_header_offset = local_off;
 
-        reader.m_entries.push_back(keel::move(entry));
+        zr.m_entries.push_back(keel::move(entry));
         pos += rec_len;
     }
 
-    return reader;
+    return zr;
 }
 
 Optional<usize> ZipReader::find(StringRef name) const noexcept {
@@ -246,31 +291,62 @@ Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts) co
     if (opts.max_output_bytes > 0u && e.uncompressed_size > as<u64>(opts.max_output_bytes)) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
-
-    if (e.local_header_offset > as<u64>(m_archive.size())) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    const usize loff = as<usize>(e.local_header_offset);
-    if (m_archive.size() - loff < 30u) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    const u8* lhdr = m_archive.data() + loff;
-    if (load_le32(lhdr) != kSigLocalFile) [[unlikely]] {
-        return ErrorCode::InvalidData;
-    }
-    const u16 l_name_len = load_le16(lhdr + 26u);
-    const u16 l_extra_len = load_le16(lhdr + 28u);
-    const usize l_hdr_size = 30u + as<usize>(l_name_len) + as<usize>(l_extra_len);
-    if (m_archive.size() - loff < l_hdr_size) [[unlikely]] {
-        return ErrorCode::EndOfFile;
-    }
-    const usize data_off = loff + l_hdr_size;
-    if (e.compressed_size > as<u64>(m_archive.size() - data_off)) [[unlikely]] {
-        return ErrorCode::EndOfFile;
+    if (e.compressed_size > as<u64>(Limits<usize>::kMax / 2u)) [[unlikely]] {
+        return ErrorCode::OutOfRange;
     }
 
-    const ArrayRef<u8> payload = m_archive.slice(data_off, as<usize>(e.compressed_size));
     Allocator* dst_alloc = opts.allocator ? opts.allocator : m_alloc;
+    ArenaTemp scratch = get_scratch(dst_alloc);
+    ByteRef payload{};
+
+    if (m_reader != nullptr) {
+        const u64 fsize = m_reader->size();
+        if (e.local_header_offset > fsize || fsize - e.local_header_offset < 30ull) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        u8 lhdr[30]{};
+        KEEL_TRY(m_reader->read_exact(e.local_header_offset, MutByteRef(lhdr, 30u)));
+        if (load_le32(lhdr) != kSigLocalFile) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        const u64 l_hdr_size = 30ull + as<u64>(load_le16(lhdr + 26u)) + as<u64>(load_le16(lhdr + 28u));
+        if (fsize - e.local_header_offset < l_hdr_size) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        const u64 data_off = e.local_header_offset + l_hdr_size;
+        if (e.compressed_size > fsize - data_off) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        const usize csz = as<usize>(e.compressed_size);
+        if (csz > 0u) {
+            MutByteRef comp_buf = scratch.alloc_slice<u8>(csz);
+            KEEL_TRY(m_reader->read_exact(data_off, comp_buf));
+            payload = comp_buf;
+        }
+    } else {
+        if (e.local_header_offset > as<u64>(m_archive.size())) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        const usize loff = as<usize>(e.local_header_offset);
+        if (m_archive.size() - loff < 30u) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        const u8* lhdr = m_archive.data() + loff;
+        if (load_le32(lhdr) != kSigLocalFile) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+        const u16 l_name_len = load_le16(lhdr + 26u);
+        const u16 l_extra_len = load_le16(lhdr + 28u);
+        const usize l_hdr_size = 30u + as<usize>(l_name_len) + as<usize>(l_extra_len);
+        if (m_archive.size() - loff < l_hdr_size) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        const usize data_off = loff + l_hdr_size;
+        if (e.compressed_size > as<u64>(m_archive.size() - data_off)) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        payload = m_archive.slice(data_off, as<usize>(e.compressed_size));
+    }
 
     Array<u8> out(dst_alloc);
     if (e.method == as<u16>(ZipMethod::Store)) {
@@ -313,7 +389,7 @@ ZipWriter::ZipWriter(Allocator* alloc)
       m_buf(m_alloc),
       m_entries(m_alloc) {}
 
-ErrorCode ZipWriter::add_file(StringRef name, ArrayRef<u8> data, i32 level) {
+Error ZipWriter::add_file(StringRef name, ByteRef data, i32 level) {
     if (m_finished) return ErrorCode::InvalidArgument;
     if (name.empty() || name.size() > 65535u) return ErrorCode::InvalidArgument;
     if (m_entries.size() >= 65534u) return ErrorCode::OutOfRange;
@@ -370,7 +446,7 @@ ErrorCode ZipWriter::add_file(StringRef name, ArrayRef<u8> data, i32 level) {
     return ErrorCode::Ok;
 }
 
-ErrorCode ZipWriter::add_directory(StringRef name) {
+Error ZipWriter::add_directory(StringRef name) {
     if (name.empty()) return ErrorCode::InvalidArgument;
     if (name.data()[name.size() - 1u] == '/') {
         return add_file(name, ArrayRef<u8>{}, 0);

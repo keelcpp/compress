@@ -1,5 +1,6 @@
 #include "keel/compress/gzip.h"
 
+#include "keel/arena.h"
 #include "keel/compress/checksum.h"
 
 namespace keel::compress {
@@ -175,7 +176,21 @@ Array<u8> gzip_compress(ArrayRef<u8> src, const GzipOptions& opts) {
     return out;
 }
 
-Result<Array<u8>> gzip_decompress(ArrayRef<u8> src, const InflateOptions& opts) {
+Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts, MutByteRef dst) {
+    ArenaTemp scratch = get_scratch(opts.allocator);
+    GzipOptions sopts = opts;
+    sopts.allocator = scratch.allocator();
+    Array<u8> comp = gzip_compress(src, sopts);
+    if (comp.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!comp.empty()) {
+        mem_copy(dst.data(), comp.data(), comp.size());
+    }
+    return comp.size();
+}
+
+Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts) {
     if (src.empty()) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -207,7 +222,7 @@ Result<Array<u8>> gzip_decompress(ArrayRef<u8> src, const InflateOptions& opts) 
                 usize consumed = 0u;
                 InflateOptions probe = member_opts;
                 probe.max_output_bytes = 1u;
-                KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), consumed, probe));
+                KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), probe, consumed));
                 if (!part.empty()) return ErrorCode::OutOfRange;
                 const usize tr_off = hdr_len + consumed;
                 if (rem.size() - tr_off < 8u) return ErrorCode::EndOfFile;
@@ -220,7 +235,7 @@ Result<Array<u8>> gzip_decompress(ArrayRef<u8> src, const InflateOptions& opts) 
         }
 
         usize consumed = 0u;
-        KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), consumed, member_opts));
+        KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), member_opts, consumed));
 
         const usize tr_off = hdr_len + consumed;
         if (rem.size() - tr_off < 8u) [[unlikely]] {
@@ -243,6 +258,22 @@ Result<Array<u8>> gzip_decompress(ArrayRef<u8> src, const InflateOptions& opts) 
     }
 
     return out;
+}
+
+Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    InflateOptions opts{};
+    opts.expected_size_hint = dst.size();
+    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
+    opts.allocator = scratch.allocator();
+    KEEL_TRY_ASSIGN(Array<u8> dec, gzip_decompress(src, opts));
+    if (dec.size() > dst.size()) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    if (!dec.empty()) {
+        mem_copy(dst.data(), dec.data(), dec.size());
+    }
+    return dec.size();
 }
 
 } // namespace keel::compress
