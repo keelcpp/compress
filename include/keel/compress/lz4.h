@@ -11,7 +11,7 @@ namespace keel::compress {
 // ---------------------------------------------------------------------------
 // LZ4 Raw Block Format (high-speed LZ77)
 // ---------------------------------------------------------------------------
-[[nodiscard]] inline usize lz4_compress_bound(usize input_size) noexcept {
+[[nodiscard]] constexpr usize lz4_compress_bound(usize input_size) noexcept {
     return input_size + (input_size / 255u) + 16u;
 }
 
@@ -20,8 +20,6 @@ namespace keel::compress {
 [[nodiscard]] Result<usize> lz4_compress_block_into(ByteRef src, MutByteRef dst) noexcept;
 
 // Decompresses a raw LZ4 block with an exact or maximum output size bound.
-// Returns ErrorCode::OutOfRange if output exceeds max_output_bytes (or `dst.size()`),
-// ErrorCode::EndOfFile on truncation, or ErrorCode::InvalidData on malformed offset/match.
 [[nodiscard]] Result<Array<u8>> lz4_decompress_block(ByteRef src,
                                                      usize max_output_bytes = kDefaultMaxDecompressBytes,
                                                      Allocator* alloc = nullptr);
@@ -29,8 +27,6 @@ namespace keel::compress {
 
 // ---------------------------------------------------------------------------
 // LZ4 Frame Format (Official LZ4 Frame Format Specification v1.6.4)
-// Supports ContentSize, BlockChecksum, ContentChecksum (XXH32),
-// independent blocks (64KB / 256KB / 1MB / 4MB), and skippable frames.
 // ---------------------------------------------------------------------------
 enum class Lz4BlockSize : u8 {
     Max64KB = 4u,
@@ -44,16 +40,19 @@ struct Lz4FrameOptions {
     bool content_checksum = true;
     bool block_checksum = false;
     bool write_content_size = true;
-    Allocator* allocator = nullptr;
 };
 
-[[nodiscard]] Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts = {});
-[[nodiscard]] Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts, MutByteRef dst);
-[[nodiscard]] inline Result<usize> lz4_frame_compress_into(ByteRef src, MutByteRef dst) {
-    return lz4_frame_compress_into(src, Lz4FrameOptions{}, dst);
+[[nodiscard]] Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts = {},
+                                           Allocator* alloc = nullptr);
+[[nodiscard]] Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts,
+                                                    MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] inline Result<usize> lz4_frame_compress_into(ByteRef src, MutByteRef dst,
+                                                           Allocator* scratch_alloc = nullptr) {
+    return lz4_frame_compress_into(src, Lz4FrameOptions{}, dst, scratch_alloc);
 }
 
-[[nodiscard]] Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts = {});
+[[nodiscard]] Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts = {},
+                                                     Allocator* alloc = nullptr);
 [[nodiscard]] Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
 
 } // namespace keel::compress

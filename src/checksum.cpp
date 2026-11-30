@@ -256,14 +256,14 @@ void XxHash32::update(ByteRef s) noexcept {
     if (m_buf_len > 0u) {
         const usize want = 16u - as<usize>(m_buf_len);
         const usize take = (len < want) ? len : want;
-        mem_copy(m_buf + m_buf_len, data, take);
+        mem_copy(m_buf.data() + m_buf_len, data, take);
         m_buf_len += as<u32>(take);
         off += take;
         if (m_buf_len == 16u) {
-            m_v1 = xxh32_round(m_v1, load_le32(m_buf + 0u));
-            m_v2 = xxh32_round(m_v2, load_le32(m_buf + 4u));
-            m_v3 = xxh32_round(m_v3, load_le32(m_buf + 8u));
-            m_v4 = xxh32_round(m_v4, load_le32(m_buf + 12u));
+            m_v1 = xxh32_round(m_v1, load_le32(m_buf.data() + 0u));
+            m_v2 = xxh32_round(m_v2, load_le32(m_buf.data() + 4u));
+            m_v3 = xxh32_round(m_v3, load_le32(m_buf.data() + 8u));
+            m_v4 = xxh32_round(m_v4, load_le32(m_buf.data() + 12u));
             m_buf_len = 0u;
         }
     }
@@ -278,7 +278,7 @@ void XxHash32::update(ByteRef s) noexcept {
 
     if (off < len) {
         const usize rem = len - off;
-        mem_copy(m_buf, data + off, rem);
+        mem_copy(m_buf.data(), data + off, rem);
         m_buf_len = as<u32>(rem);
     }
 }
@@ -293,7 +293,7 @@ u32 XxHash32::finalize() const noexcept {
     usize off = 0u;
     const usize end = as<usize>(m_buf_len);
     while (off + 4u <= end) {
-        h32 += load_le32(m_buf + off) * kXxh32Prime3;
+        h32 += load_le32(m_buf.data() + off) * kXxh32Prime3;
         h32 = rotl32(h32, 17u) * kXxh32Prime4;
         off += 4u;
     }
@@ -340,14 +340,14 @@ void XxHash64::update(ByteRef s) noexcept {
     if (m_buf_len > 0u) {
         const usize want = 32u - as<usize>(m_buf_len);
         const usize take = (len < want) ? len : want;
-        mem_copy(m_buf + m_buf_len, data, take);
+        mem_copy(m_buf.data() + m_buf_len, data, take);
         m_buf_len += as<u32>(take);
         off += take;
         if (m_buf_len == 32u) {
-            m_v1 = xxh64_round(m_v1, load_le64(m_buf + 0u));
-            m_v2 = xxh64_round(m_v2, load_le64(m_buf + 8u));
-            m_v3 = xxh64_round(m_v3, load_le64(m_buf + 16u));
-            m_v4 = xxh64_round(m_v4, load_le64(m_buf + 24u));
+            m_v1 = xxh64_round(m_v1, load_le64(m_buf.data() + 0u));
+            m_v2 = xxh64_round(m_v2, load_le64(m_buf.data() + 8u));
+            m_v3 = xxh64_round(m_v3, load_le64(m_buf.data() + 16u));
+            m_v4 = xxh64_round(m_v4, load_le64(m_buf.data() + 24u));
             m_buf_len = 0u;
         }
     }
@@ -362,7 +362,7 @@ void XxHash64::update(ByteRef s) noexcept {
 
     if (off < len) {
         const usize rem = len - off;
-        mem_copy(m_buf, data + off, rem);
+        mem_copy(m_buf.data(), data + off, rem);
         m_buf_len = as<u32>(rem);
     }
 }
@@ -384,13 +384,13 @@ u64 XxHash64::finalize() const noexcept {
     usize off = 0u;
     const usize end = as<usize>(m_buf_len);
     while (off + 8u <= end) {
-        const u64 k1 = xxh64_round(0u, load_le64(m_buf + off));
+        const u64 k1 = xxh64_round(0u, load_le64(m_buf.data() + off));
         h64 ^= k1;
         h64 = rotl64(h64, 27u) * kXxh64Prime1 + kXxh64Prime4;
         off += 8u;
     }
     if (off + 4u <= end) {
-        h64 ^= as<u64>(load_le32(m_buf + off)) * kXxh64Prime1;
+        h64 ^= as<u64>(load_le32(m_buf.data() + off)) * kXxh64Prime1;
         h64 = rotl64(h64, 23u) * kXxh64Prime2 + kXxh64Prime3;
         off += 4u;
     }

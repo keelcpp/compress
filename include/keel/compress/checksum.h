@@ -2,6 +2,7 @@
 
 #include "keel/core.h"
 #include "keel/ref.h"
+#include "keel/static_array.h"
 
 namespace keel::compress {
 
@@ -45,7 +46,7 @@ private:
     u32 m_v2 = 0u;
     u32 m_v3 = 0u;
     u32 m_v4 = 0u;
-    u8 m_buf[16] = {};
+    StaticArray<u8, 16> m_buf{};
     u32 m_buf_len = 0u;
     u32 m_seed = 0u;
 };
@@ -73,7 +74,7 @@ private:
     u64 m_v2 = 0u;
     u64 m_v3 = 0u;
     u64 m_v4 = 0u;
-    u8 m_buf[32] = {};
+    StaticArray<u8, 32> m_buf{};
     u32 m_buf_len = 0u;
     u64 m_seed = 0u;
 };

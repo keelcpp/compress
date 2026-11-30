@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(keel_compress VERSION 0.2.0 LANGUAGES CXX)
 
 option(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI "Compile keel_compress without C++ exceptions and RTTI" OFF)
@@ -12,11 +12,13 @@ if(NOT TARGET keel::keel)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../keel/CMakeLists.txt" AND NOT DEFINED FETCHCONTENT_SOURCE_DIR_KEEL)
         set(FETCHCONTENT_SOURCE_DIR_KEEL "${CMAKE_CURRENT_SOURCE_DIR}/../keel" CACHE PATH "Local keel checkout")
     endif()
-    set(KEEL_NO_EXCEPTIONS_RTTI ${KEEL_COMPRESS_NO_EXCEPTIONS_RTTI} CACHE BOOL "" FORCE)
+    if(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI)
+        set(KEEL_NO_EXCEPTIONS_RTTI ON CACHE BOOL "" FORCE)
+    endif()
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        cb3ae76d5e77343d164c51ddd2240ed1b891df9c
+        GIT_TAG        [main 09b2db0] Standardize keel core API 1.0  16 files changed, 202 insertions(+), 229 deletions(-) PUSHED keel -> 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623 09b2db03456bb1ca0f59d2fdd08c4ba3b3ed7623
     )
     FetchContent_MakeAvailable(keel)
 endif()
@@ -57,6 +59,10 @@ else()
     if(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI)
         target_compile_options(keel_compress PUBLIC -fno-exceptions -fno-rtti)
     endif()
+endif()
+
+if(KEEL_COMPRESS_BUILD_TESTS)
+    enable_testing()
 endif()
 
 if(COMMAND keel_enforce_guidelines)

@@ -328,8 +328,9 @@ void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
     KEEL_ASSERT(ec2 == ErrorCode::Ok);
 }
 
-[[nodiscard]] Result<Array<u8>> inflate_raw_impl(ArrayRef<u8> src, const InflateOptions& opts, usize* out_consumed) {
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : default_allocator();
+[[nodiscard]] Result<Array<u8>> inflate_raw_impl(ByteRef src, const InflateOptions& opts,
+                                                 Allocator* alloc, usize* out_consumed) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
     Array<u8> out(dst_alloc);
 
     if (opts.expected_size_hint > 0u) {
@@ -1221,12 +1222,14 @@ void write_gzip_minimal_header(Array<u8>& out, i32 level) {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-Result<Array<u8>> inflate_raw(ByteRef src, const InflateOptions& opts) {
-    return inflate_raw_impl(src, opts, nullptr);
+Result<Array<u8>> inflate_raw(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
+    return inflate_raw_impl(src, opts, alloc, nullptr);
 }
 
-Result<Array<u8>> inflate_raw_ex(ByteRef src, const InflateOptions& opts, usize& consumed_out) {
-    return inflate_raw_impl(src, opts, &consumed_out);
+Result<InflateResult> inflate_raw_ex(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
+    usize consumed = 0u;
+    KEEL_TRY_ASSIGN(Array<u8> data, inflate_raw_impl(src, opts, alloc, &consumed));
+    return InflateResult{keel::move(data), consumed};
 }
 
 Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
@@ -1234,8 +1237,7 @@ Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_a
     InflateOptions opts{};
     opts.expected_size_hint = dst.size();
     opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    opts.allocator = scratch.allocator();
-    KEEL_TRY_ASSIGN(Array<u8> dec, inflate_raw_impl(src, opts, nullptr));
+    KEEL_TRY_ASSIGN(Array<u8> dec, inflate_raw_impl(src, opts, scratch.allocator(), nullptr));
     if (dec.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
@@ -1264,7 +1266,7 @@ Result<usize> deflate_raw_into(ByteRef src, i32 level, MutByteRef dst, Allocator
     return comp.size();
 }
 
-Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts) {
+Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
     if (src.size() < 6u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -1283,7 +1285,7 @@ Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts) {
 
     usize consumed_deflate = 0u;
     KEEL_TRY_ASSIGN(Array<u8> uncompressed,
-                    inflate_raw_impl(src.slice(2u, src.size() - 6u), opts, &consumed_deflate));
+                    inflate_raw_impl(src.slice(2u, src.size() - 6u), opts, alloc, &consumed_deflate));
 
     const usize adler_pos = 2u + consumed_deflate;
     if (adler_pos + 4u > src.size()) [[unlikely]] {
@@ -1304,8 +1306,7 @@ Result<usize> zlib_decompress_into(ByteRef src, MutByteRef dst, Allocator* scrat
     InflateOptions opts{};
     opts.expected_size_hint = dst.size();
     opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    opts.allocator = scratch.allocator();
-    KEEL_TRY_ASSIGN(Array<u8> dec, zlib_decompress(src, opts));
+    KEEL_TRY_ASSIGN(Array<u8> dec, zlib_decompress(src, opts, scratch.allocator()));
     if (dec.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
@@ -1433,7 +1434,8 @@ Array<u8> DeflateStream::finish() {
 // ---------------------------------------------------------------------------
 // Streaming InflateStream (bounded 32 KiB sliding window)
 // ---------------------------------------------------------------------------
-ErrorCode InflateStream::StreamHuff::build(const u8* lens, i32 count, bool allow_empty) {
+ErrorCode InflateStream::StreamHuff::build(ByteRef lens, bool allow_empty) {
+    const i32 count = as<i32>(lens.size());
     for (usize i = 0u; i < kPrimarySize; ++i) primary[i] = kInvalid;
     sub.clear();
     empty = false;
@@ -1441,7 +1443,7 @@ ErrorCode InflateStream::StreamHuff::build(const u8* lens, i32 count, bool allow
     i32 bl_count[16] = {};
     i32 max_len = 0;
     for (i32 i = 0; i < count; ++i) {
-        const i32 len = as<i32>(lens[i]);
+        const i32 len = as<i32>(lens[as<usize>(i)]);
         if (len > 15) return ErrorCode::InvalidData;
         if (len > 0) {
             ++bl_count[len];
@@ -1471,7 +1473,7 @@ ErrorCode InflateStream::StreamHuff::build(const u8* lens, i32 count, bool allow
     u8 sub_max[kPrimarySize] = {};
     constexpr u64 kMask = kPrimarySize - 1u;
     for (i32 i = 0; i < count; ++i) {
-        const i32 len = as<i32>(lens[i]);
+        const i32 len = as<i32>(lens[as<usize>(i)]);
         if (len == 0) continue;
         const u16 rev = bit_reverse(next_code[len]++, len);
         sym_codes[i] = rev;
@@ -1492,7 +1494,7 @@ ErrorCode InflateStream::StreamHuff::build(const u8* lens, i32 count, bool allow
     }
 
     for (i32 i = 0; i < count; ++i) {
-        const i32 len = as<i32>(lens[i]);
+        const i32 len = as<i32>(lens[as<usize>(i)]);
         if (len == 0) continue;
         const u16 rev = sym_codes[i];
         if (len <= kPrimaryBits) {
@@ -1520,14 +1522,21 @@ ErrorCode InflateStream::StreamHuff::build(const u8* lens, i32 count, bool allow
     return ErrorCode::Ok;
 }
 
-InflateStream::InflateStream(StreamFormat fmt, const InflateOptions& opts)
+InflateStream::InflateStream(StreamFormat fmt, const InflateOptions& opts, Allocator* alloc)
     : m_format(fmt),
       m_max_out(opts.max_output_bytes),
-      m_alloc(opts.allocator ? opts.allocator : default_allocator()),
+      m_alloc(alloc ? alloc : default_allocator()),
       m_window(32768u, u8{0u}, m_alloc),
+      m_out(m_alloc),
       m_lit_tree(m_alloc),
       m_dist_tree(m_alloc),
       m_cl_tree(m_alloc) {
+    if (opts.expected_size_hint > 0u) {
+        constexpr usize kMaxInitialReserve = 16ULL * 1024u * 1024u;
+        usize reserve_cap = keel::min(opts.expected_size_hint, kMaxInitialReserve);
+        if (m_max_out > 0u) reserve_cap = keel::min(reserve_cap, m_max_out);
+        m_out.reserve(reserve_cap);
+    }
     if (fmt == StreamFormat::Zlib) {
         m_state = State::ZlibHdr;
         m_tmp_need = 2u;
@@ -1555,27 +1564,27 @@ void InflateStream::reset_for_next_gzip_member() noexcept {
     m_state = State::GzipHdrFixed;
 }
 
-ErrorCode InflateStream::emit_byte(u8 b, Array<u8>& out) {
+ErrorCode InflateStream::emit_byte(u8 b) {
     if (m_max_out > 0u && m_total_out >= m_max_out) [[unlikely]] {
         m_error = ErrorCode::OutOfRange;
         m_state = State::Failed;
         return m_error;
     }
-    out.push_back(b);
+    m_out.push_back(b);
     m_window[m_win_pos] = b;
     m_win_pos = (m_win_pos + 1u) & 32767u;
     if (m_win_fill < 32768u) ++m_win_fill;
     ++m_member_out;
     ++m_total_out;
     if (m_format == StreamFormat::Zlib) {
-        m_adler = adler32_update(m_adler, ArrayRef<u8>(&b, 1u));
+        m_adler = adler32_update(m_adler, ByteRef(&b, 1u));
     } else if (m_format == StreamFormat::Gzip) {
-        m_crc = crc32_update(m_crc, ArrayRef<u8>(&b, 1u));
+        m_crc = crc32_update(m_crc, ByteRef(&b, 1u));
     }
     return ErrorCode::Ok;
 }
 
-ErrorCode InflateStream::emit_match(usize length, usize dist, Array<u8>& out) {
+ErrorCode InflateStream::emit_match(usize length, usize dist) {
     if (dist == 0u || dist > m_win_fill) [[unlikely]] {
         m_error = ErrorCode::InvalidData;
         m_state = State::Failed;
@@ -1586,9 +1595,9 @@ ErrorCode InflateStream::emit_match(usize length, usize dist, Array<u8>& out) {
         m_state = State::Failed;
         return m_error;
     }
-    const usize old_sz = out.size();
-    out.resize(old_sz + length);
-    u8* dst = out.data() + old_sz;
+    const usize old_sz = m_out.size();
+    m_out.resize(old_sz + length);
+    u8* dst = m_out.data() + old_sz;
     for (usize k = 0u; k < length; ++k) {
         const u8 b = m_window[(m_win_pos - dist) & 32767u];
         dst[k] = b;
@@ -1599,14 +1608,14 @@ ErrorCode InflateStream::emit_match(usize length, usize dist, Array<u8>& out) {
     m_member_out += length;
     m_total_out += length;
     if (m_format == StreamFormat::Zlib) {
-        m_adler = adler32_update(m_adler, ArrayRef<u8>(dst, length));
+        m_adler = adler32_update(m_adler, ByteRef(dst, length));
     } else if (m_format == StreamFormat::Gzip) {
-        m_crc = crc32_update(m_crc, ArrayRef<u8>(dst, length));
+        m_crc = crc32_update(m_crc, ByteRef(dst, length));
     }
     return ErrorCode::Ok;
 }
 
-Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
+Error InflateStream::update(ByteRef chunk) {
     if (m_error != ErrorCode::Ok) return m_error;
 
     const u8* data = chunk.data();
@@ -1726,7 +1735,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             u8 b = 0u;
             while (m_tmp_pos < 10u && align_byte_pull(b)) {
                 m_tmp[m_tmp_pos++] = b;
-                m_gz_hcrc = crc32_update(m_gz_hcrc, ArrayRef<u8>(&b, 1u));
+                m_gz_hcrc = crc32_update(m_gz_hcrc, ByteRef(&b, 1u));
             }
             if (m_tmp_pos < 10u) return ErrorCode::Ok;
             if (m_tmp[0] != 0x1Fu || m_tmp[1] != 0x8Bu) return fail(ErrorCode::InvalidData);
@@ -1746,7 +1755,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             u8 b = 0u;
             while (m_tmp_pos < 2u && align_byte_pull(b)) {
                 m_tmp[m_tmp_pos++] = b;
-                m_gz_hcrc = crc32_update(m_gz_hcrc, ArrayRef<u8>(&b, 1u));
+                m_gz_hcrc = crc32_update(m_gz_hcrc, ByteRef(&b, 1u));
             }
             if (m_tmp_pos < 2u) return ErrorCode::Ok;
             m_stored_rem = as<usize>(m_tmp[0]) | (as<usize>(m_tmp[1]) << 8u);
@@ -1758,7 +1767,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
         case State::GzipExtraSkip: {
             u8 b = 0u;
             while (m_stored_rem > 0u && align_byte_pull(b)) {
-                m_gz_hcrc = crc32_update(m_gz_hcrc, ArrayRef<u8>(&b, 1u));
+                m_gz_hcrc = crc32_update(m_gz_hcrc, ByteRef(&b, 1u));
                 --m_stored_rem;
             }
             if (m_stored_rem > 0u) return ErrorCode::Ok;
@@ -1773,7 +1782,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             u8 b = 0u;
             bool done = false;
             while (align_byte_pull(b)) {
-                m_gz_hcrc = crc32_update(m_gz_hcrc, ArrayRef<u8>(&b, 1u));
+                m_gz_hcrc = crc32_update(m_gz_hcrc, ByteRef(&b, 1u));
                 if (b == 0u) { done = true; break; }
             }
             if (!done) return ErrorCode::Ok;
@@ -1787,7 +1796,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             u8 b = 0u;
             bool done = false;
             while (align_byte_pull(b)) {
-                m_gz_hcrc = crc32_update(m_gz_hcrc, ArrayRef<u8>(&b, 1u));
+                m_gz_hcrc = crc32_update(m_gz_hcrc, ByteRef(&b, 1u));
                 if (b == 0u) { done = true; break; }
             }
             if (!done) return ErrorCode::Ok;
@@ -1822,8 +1831,8 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
                 for (i32 i = 280; i <= 287; ++i) lit_lens[i] = 8u;
                 u8 dist_lens[32];
                 for (i32 i = 0; i < 32; ++i) dist_lens[i] = 5u;
-                [[maybe_unused]] const ErrorCode e1 = m_lit_tree.build(lit_lens, 288);
-                [[maybe_unused]] const ErrorCode e2 = m_dist_tree.build(dist_lens, 32);
+                [[maybe_unused]] const ErrorCode e1 = m_lit_tree.build(ByteRef(lit_lens, 288u));
+                [[maybe_unused]] const ErrorCode e2 = m_dist_tree.build(ByteRef(dist_lens, 32u));
                 m_state = State::DecodeLitLen;
             } else if (btype == 2u) {
                 m_state = State::DynHdr;
@@ -1849,7 +1858,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
         case State::StoredBody: {
             u8 b = 0u;
             while (m_stored_rem > 0u && align_byte_pull(b)) {
-                const ErrorCode ec = emit_byte(b, out);
+                const ErrorCode ec = emit_byte(b);
                 if (ec != ErrorCode::Ok) return ec;
                 --m_stored_rem;
             }
@@ -1872,7 +1881,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             m_hdist = as<i32>((bits >> 5u) & 0x1Fu) + 1;
             m_hclen = as<i32>((bits >> 10u) & 0x0Fu) + 4;
             if (m_hlit > 286 || m_hdist > 30) return fail(ErrorCode::InvalidData);
-            for (i32 i = 0; i < 19; ++i) m_cl_lens[i] = 0u;
+            for (usize i = 0u; i < 19u; ++i) m_cl_lens[i] = 0u;
             m_cl_idx = 0;
             m_state = State::DynClLens;
             break;
@@ -1882,11 +1891,11 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             while (m_cl_idx < m_hclen) {
                 u32 v = 0u;
                 if (!take_bits(3, v)) return ErrorCode::Ok;
-                m_cl_lens[kCodeLengthOrder[m_cl_idx++]] = as<u8>(v);
+                m_cl_lens[as<usize>(kCodeLengthOrder[m_cl_idx++])] = as<u8>(v);
             }
-            const ErrorCode ec = m_cl_tree.build(m_cl_lens, 19);
+            const ErrorCode ec = m_cl_tree.build(ByteRef(m_cl_lens.data(), 19u));
             if (ec != ErrorCode::Ok) return fail(ec);
-            for (i32 i = 0; i < 320; ++i) m_all_lens[i] = 0u;
+            for (usize i = 0u; i < 320u; ++i) m_all_lens[i] = 0u;
             m_lens_idx = 0;
             m_pending_cl_sym = -1;
             m_state = State::DynCodeLens;
@@ -1902,7 +1911,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
                     if (rc == 0) return ErrorCode::Ok;
                     if (rc < 0) return fail(ErrorCode::InvalidData);
                     if (sym < 16) {
-                        m_all_lens[m_lens_idx++] = as<u8>(sym);
+                        m_all_lens[as<usize>(m_lens_idx++)] = as<u8>(sym);
                         continue;
                     }
                     m_pending_cl_sym = sym;
@@ -1914,8 +1923,8 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
                     if (!take_bits(2, ex)) return ErrorCode::Ok;
                     const i32 rep = as<i32>(ex) + 3;
                     if (m_lens_idx + rep > total) return fail(ErrorCode::InvalidData);
-                    const u8 prev = m_all_lens[m_lens_idx - 1];
-                    for (i32 r = 0; r < rep; ++r) m_all_lens[m_lens_idx++] = prev;
+                    const u8 prev = m_all_lens[as<usize>(m_lens_idx - 1)];
+                    for (i32 r = 0; r < rep; ++r) m_all_lens[as<usize>(m_lens_idx++)] = prev;
                 } else if (sym == 17 || sym == 18) {
                     const i32 ebits = (sym == 17) ? 3 : 7;
                     const i32 base = (sym == 17) ? 3 : 11;
@@ -1923,16 +1932,16 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
                     if (!take_bits(ebits, ex)) return ErrorCode::Ok;
                     const i32 rep = as<i32>(ex) + base;
                     if (m_lens_idx + rep > total) return fail(ErrorCode::InvalidData);
-                    for (i32 r = 0; r < rep; ++r) m_all_lens[m_lens_idx++] = 0u;
+                    for (i32 r = 0; r < rep; ++r) m_all_lens[as<usize>(m_lens_idx++)] = 0u;
                 } else {
                     return fail(ErrorCode::InvalidData);
                 }
                 m_pending_cl_sym = -1;
             }
             if (m_all_lens[256] == 0u) return fail(ErrorCode::InvalidData);
-            ErrorCode ec = m_lit_tree.build(m_all_lens, m_hlit);
+            ErrorCode ec = m_lit_tree.build(ByteRef(m_all_lens.data(), as<usize>(m_hlit)));
             if (ec != ErrorCode::Ok) return fail(ec);
-            ec = m_dist_tree.build(m_all_lens + m_hlit, m_hdist, true);
+            ec = m_dist_tree.build(ByteRef(m_all_lens.data() + m_hlit, as<usize>(m_hdist)), true);
             if (ec != ErrorCode::Ok) return fail(ec);
             m_state = State::DecodeLitLen;
             break;
@@ -1944,7 +1953,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             if (rc == 0) return ErrorCode::Ok;
             if (rc < 0) return fail(ErrorCode::InvalidData);
             if (sym < 256) [[likely]] {
-                const ErrorCode ec = emit_byte(as<u8>(sym), out);
+                const ErrorCode ec = emit_byte(as<u8>(sym));
                 if (ec != ErrorCode::Ok) return ec;
             } else if (sym == 256) {
                 if (m_bfinal) {
@@ -1988,7 +1997,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             u32 ex = 0u;
             if (ebits > 0 && !take_bits(ebits, ex)) return ErrorCode::Ok;
             const usize dist = as<usize>(kDistBase[m_pending_dist_sym]) + as<usize>(ex);
-            const ErrorCode ec = emit_match(m_pending_length, dist, out);
+            const ErrorCode ec = emit_match(m_pending_length, dist);
             if (ec != ErrorCode::Ok) return ec;
             m_state = State::DecodeLitLen;
             break;
@@ -2029,7 +2038,7 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
             reset_for_next_gzip_member();
             m_tmp[0] = b;
             m_tmp_pos = 1u;
-            m_gz_hcrc = crc32_update(0u, ArrayRef<u8>(&b, 1u));
+            m_gz_hcrc = crc32_update(0u, ByteRef(&b, 1u));
             break;
         }
 
@@ -2042,14 +2051,20 @@ Error InflateStream::push(ByteRef chunk, Array<u8>& out) {
     }
 }
 
-Error InflateStream::finish() noexcept {
+Array<u8> InflateStream::take_output() {
+    Array<u8> res(keel::move(m_out));
+    m_out = Array<u8>(m_alloc);
+    return res;
+}
+
+Result<Array<u8>> InflateStream::finish() {
     if (m_error != ErrorCode::Ok) return m_error;
     if (!m_finished) {
         m_error = ErrorCode::EndOfFile;
         m_state = State::Failed;
         return m_error;
     }
-    return ErrorCode::Ok;
+    return take_output();
 }
 
 } // namespace keel::compress

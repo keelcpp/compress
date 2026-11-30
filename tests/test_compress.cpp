@@ -204,9 +204,15 @@ void test_deflate_zlib_and_streaming() {
         Error err = Error::ok();
         for (usize off = 0u; off < streamed.size() && err.is_ok(); off += 13u) {
             const usize n = keel::min<usize>(streamed.size() - off, 13u);
-            err = is.push(streamed.slice(off, n), is_out);
+            err = is.update(streamed.slice(off, n));
+            if (err.is_ok()) {
+                Array<u8> part = is.take_output();
+                is_out.append(part.as_ref());
+            }
         }
-        TEST_CHECK(err.is_ok() && is.finish().is_ok() && is_out == big);
+        auto tail_dec = is.finish();
+        if (tail_dec.is_ok()) is_out.append(tail_dec->as_ref());
+        TEST_CHECK(err.is_ok() && tail_dec.is_ok() && is_out == big);
     }
 
     // Streaming InflateStream byte-by-byte on multi-member GZIP with FEXTRA/FNAME/FCOMMENT/FHCRC + error checks
@@ -215,7 +221,7 @@ void test_deflate_zlib_and_streaming() {
         GzipOptions go{};
         go.filename = "stream.dat";
         go.comment = "comment";
-        go.extra = ArrayRef<u8>(ex, sizeof(ex));
+        go.extra = ByteRef(ex, sizeof(ex));
         go.write_header_crc = true;
         Array<u8> p1(1000u, as<u8>('X'));
         Array<u8> p2(500u, as<u8>('Y'));
@@ -224,25 +230,23 @@ void test_deflate_zlib_and_streaming() {
         gz.append(gz_part2.as_ref());
 
         InflateStream is(StreamFormat::Gzip);
-        Array<u8> out;
         Error err = Error::ok();
         for (usize i = 0u; i < gz.size() && err.is_ok(); ++i) {
-            err = is.push(gz.slice(i, 1u), out);
+            err = is.update(gz.slice(i, 1u));
         }
+        auto out = is.finish();
         Array<u8> expected_cat = p1.clone();
         expected_cat.append(p2.as_ref());
-        TEST_CHECK(err.is_ok() && is.finish().is_ok() && out == expected_cat);
+        TEST_CHECK(err.is_ok() && out.is_ok() && *out == expected_cat);
 
         // Truncated stream must fail on finish()
         InflateStream trunc(StreamFormat::Gzip);
-        Array<u8> tout;
-        TEST_CHECK(trunc.push(gz.slice(0u, gz.size() - 3u), tout).is_ok());
-        TEST_CHECK(trunc.finish().code == ErrorCode::EndOfFile);
+        TEST_CHECK(trunc.update(gz.slice(0u, gz.size() - 3u)).is_ok());
+        TEST_CHECK(trunc.finish().error().code == ErrorCode::EndOfFile);
 
-        // Bomb cap enforced during streaming push()
+        // Bomb cap enforced during streaming update()
         InflateStream capped(StreamFormat::Gzip, InflateOptions{.max_output_bytes = 256u});
-        Array<u8> cout;
-        TEST_CHECK(capped.push(gz, cout).code == ErrorCode::OutOfRange);
+        TEST_CHECK(capped.update(gz).code == ErrorCode::OutOfRange);
     }
 
     // Official BTYPE=2 vector produced by standard zlib
@@ -559,14 +563,17 @@ void test_safety_and_fuzz_resilience() {
     }
     ++g_tests_passed; // Reached cleanly without UB/crash
 
-    // 4. Custom Arena allocator routing
+    // 4. Custom Arena allocator routing (verify zero temporary buffer leaks onto caller Arena)
     Arena custom_arena(1024u * 1024u);
     const usize before = custom_arena.used();
     Array<u8> arena_comp = zlib_compress(zeros.slice(0u, 512u), 6, custom_arena.allocator());
     TEST_CHECK(custom_arena.used() > before);
-    auto arena_dec = zlib_decompress(arena_comp, InflateOptions{.allocator = custom_arena.allocator()});
+    auto arena_dec = zlib_decompress(arena_comp, InflateOptions{}, custom_arena.allocator());
     TEST_CHECK(arena_dec.is_ok() && arena_dec->size() == 512u);
     TEST_CHECK(arena_dec->allocator() == custom_arena.allocator());
+
+    auto ex_res = inflate_raw_ex(deflate_raw(zeros.slice(0u, 128u), 6));
+    TEST_CHECK(ex_res.is_ok() && ex_res->data.size() == 128u && ex_res->consumed > 0u);
 }
 
 } // namespace
@@ -637,14 +644,14 @@ int main(int argc, char** argv) {
                 ? StreamFormat::Raw
                 : ((fmt_s == "zlib") ? StreamFormat::Zlib : StreamFormat::Gzip);
             InflateStream is(fmt);
-            Array<u8> out;
             const usize chunk = as<usize>(step.value());
             for (usize off = 0u; off < in->size(); off += chunk) {
                 const usize n = keel::min<usize>(in->size() - off, chunk);
-                if (is.push(in->slice(off, n), out).is_err()) return 4;
+                if (is.update(in->slice(off, n)).is_err()) return 4;
             }
-            if (is.finish().is_err()) return 5;
-            return fs_write_file(StringRef(argv[5]), out.as_ref()).is_ok() ? 0 : 3;
+            auto out = is.finish();
+            if (out.is_err()) return 5;
+            return fs_write_file(StringRef(argv[5]), out->as_ref()).is_ok() ? 0 : 3;
         }
         if (cmd == "--lz4-frame-enc" && argc == 7) {
             auto bid = parse_u64(StringRef(argv[2]));

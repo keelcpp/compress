@@ -124,9 +124,9 @@ Result<GzipHeader> gzip_peek_header(ArrayRef<u8> src, Allocator* alloc) {
     return hdr;
 }
 
-Array<u8> gzip_compress(ArrayRef<u8> src, const GzipOptions& opts) {
-    Allocator* alloc = opts.allocator ? opts.allocator : default_allocator();
-    Array<u8> out(alloc);
+Array<u8> gzip_compress(ByteRef src, const GzipOptions& opts, Allocator* alloc) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Array<u8> out(dst_alloc);
     out.reserve((src.size() / 2u) + 64u);
 
     const usize xlen = keel::min<usize>(opts.extra.size(), 65535u);
@@ -168,19 +168,21 @@ Array<u8> gzip_compress(ArrayRef<u8> src, const GzipOptions& opts) {
         push_le16(out, hcrc);
     }
 
-    Array<u8> deflated = deflate_raw(src, opts.level, alloc);
-    out.append(deflated.as_ref());
+    {
+        ArenaTemp scratch = get_scratch(dst_alloc);
+        Array<u8> deflated = deflate_raw(src, opts.level, scratch.allocator());
+        out.append(deflated.as_ref());
+    }
 
     push_le32(out, crc32(src));
     push_le32(out, as<u32>(as<u64>(src.size()) & 0xFFFFFFFFull));
     return out;
 }
 
-Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts, MutByteRef dst) {
-    ArenaTemp scratch = get_scratch(opts.allocator);
-    GzipOptions sopts = opts;
-    sopts.allocator = scratch.allocator();
-    Array<u8> comp = gzip_compress(src, sopts);
+Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts,
+                                 MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<u8> comp = gzip_compress(src, opts, scratch.allocator());
     if (comp.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
@@ -190,13 +192,13 @@ Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts, MutByteRe
     return comp.size();
 }
 
-Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts) {
+Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
     if (src.empty()) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* alloc = opts.allocator ? opts.allocator : default_allocator();
-    Array<u8> out(alloc);
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Array<u8> out(dst_alloc);
     if (opts.expected_size_hint > 0u) {
         constexpr usize kMaxReserve = 16ULL * 1024u * 1024u;
         usize cap = keel::min(opts.expected_size_hint, kMaxReserve);
@@ -206,25 +208,24 @@ Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts) {
 
     usize pos = 0u;
     while (pos < src.size()) {
-        const ArrayRef<u8> rem = src.slice(pos);
-        KEEL_TRY_ASSIGN(const usize hdr_len, parse_gzip_header_impl(rem, nullptr, alloc));
+        const ByteRef rem = src.slice(pos);
+        KEEL_TRY_ASSIGN(const usize hdr_len, parse_gzip_header_impl(rem, nullptr, dst_alloc));
         if (rem.size() < hdr_len + 8u) [[unlikely]] {
             return ErrorCode::EndOfFile;
         }
 
         InflateOptions member_opts = opts;
-        member_opts.allocator = alloc;
         if (opts.max_output_bytes > 0u) {
             if (out.size() > opts.max_output_bytes) [[unlikely]] return ErrorCode::OutOfRange;
             member_opts.max_output_bytes = opts.max_output_bytes - out.size();
             if (member_opts.max_output_bytes == 0u) {
-                // Allow zero-byte member only
-                usize consumed = 0u;
+                ArenaTemp probe_scratch = get_scratch(dst_alloc);
                 InflateOptions probe = member_opts;
                 probe.max_output_bytes = 1u;
-                KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), probe, consumed));
-                if (!part.empty()) return ErrorCode::OutOfRange;
-                const usize tr_off = hdr_len + consumed;
+                KEEL_TRY_ASSIGN(InflateResult pres,
+                                inflate_raw_ex(rem.slice(hdr_len), probe, probe_scratch.allocator()));
+                if (!pres.data.empty()) return ErrorCode::OutOfRange;
+                const usize tr_off = hdr_len + pres.consumed;
                 if (rem.size() - tr_off < 8u) return ErrorCode::EndOfFile;
                 const u32 exp_crc = load_le32(rem.data() + tr_off);
                 const u32 exp_isize = load_le32(rem.data() + tr_off + 4u);
@@ -234,27 +235,42 @@ Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts) {
             }
         }
 
-        usize consumed = 0u;
-        KEEL_TRY_ASSIGN(Array<u8> part, inflate_raw_ex(rem.slice(hdr_len), member_opts, consumed));
-
-        const usize tr_off = hdr_len + consumed;
-        if (rem.size() - tr_off < 8u) [[unlikely]] {
-            return ErrorCode::EndOfFile;
+        if (out.empty()) {
+            KEEL_TRY_ASSIGN(InflateResult mres, inflate_raw_ex(rem.slice(hdr_len), member_opts, dst_alloc));
+            const usize tr_off = hdr_len + mres.consumed;
+            if (rem.size() - tr_off < 8u) [[unlikely]] {
+                return ErrorCode::EndOfFile;
+            }
+            const u32 exp_crc = load_le32(rem.data() + tr_off);
+            const u32 exp_isize = load_le32(rem.data() + tr_off + 4u);
+            const u32 act_crc = crc32(mres.data.as_ref());
+            const u32 act_isize = as<u32>(as<u64>(mres.data.size()) & 0xFFFFFFFFull);
+            if (exp_crc != act_crc || exp_isize != act_isize) [[unlikely]] {
+                return ErrorCode::InvalidData;
+            }
+            if (pos + tr_off + 8u == src.size()) {
+                return keel::move(mres.data);
+            }
+            out = keel::move(mres.data);
+            pos += tr_off + 8u;
+        } else {
+            ArenaTemp member_scratch = get_scratch(dst_alloc);
+            KEEL_TRY_ASSIGN(InflateResult mres,
+                            inflate_raw_ex(rem.slice(hdr_len), member_opts, member_scratch.allocator()));
+            const usize tr_off = hdr_len + mres.consumed;
+            if (rem.size() - tr_off < 8u) [[unlikely]] {
+                return ErrorCode::EndOfFile;
+            }
+            const u32 exp_crc = load_le32(rem.data() + tr_off);
+            const u32 exp_isize = load_le32(rem.data() + tr_off + 4u);
+            const u32 act_crc = crc32(mres.data.as_ref());
+            const u32 act_isize = as<u32>(as<u64>(mres.data.size()) & 0xFFFFFFFFull);
+            if (exp_crc != act_crc || exp_isize != act_isize) [[unlikely]] {
+                return ErrorCode::InvalidData;
+            }
+            out.append(mres.data.as_ref());
+            pos += tr_off + 8u;
         }
-
-        const u32 exp_crc = load_le32(rem.data() + tr_off);
-        const u32 exp_isize = load_le32(rem.data() + tr_off + 4u);
-        const u32 act_crc = crc32(part.as_ref());
-        const u32 act_isize = as<u32>(as<u64>(part.size()) & 0xFFFFFFFFull);
-        if (exp_crc != act_crc || exp_isize != act_isize) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
-
-        if (out.empty() && (pos + tr_off + 8u == src.size())) {
-            return part;
-        }
-        out.append(part.as_ref());
-        pos += tr_off + 8u;
     }
 
     return out;
@@ -265,8 +281,7 @@ Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scrat
     InflateOptions opts{};
     opts.expected_size_hint = dst.size();
     opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    opts.allocator = scratch.allocator();
-    KEEL_TRY_ASSIGN(Array<u8> dec, gzip_decompress(src, opts));
+    KEEL_TRY_ASSIGN(Array<u8> dec, gzip_decompress(src, opts, scratch.allocator()));
     if (dec.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }

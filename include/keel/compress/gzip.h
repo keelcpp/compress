@@ -15,9 +15,8 @@ struct GzipOptions {
     u8 os = 0xFFu;
     StringRef filename{};
     StringRef comment{};
-    ArrayRef<u8> extra{};
+    ByteRef extra{};
     bool write_header_crc = false;
-    Allocator* allocator = nullptr;
 };
 
 struct GzipHeader {
@@ -35,22 +34,23 @@ struct GzipHeader {
 [[nodiscard]] Result<GzipHeader> gzip_peek_header(ByteRef src, Allocator* alloc = nullptr);
 
 // RFC 1952 GZIP compression.
-[[nodiscard]] Array<u8> gzip_compress(ByteRef src, const GzipOptions& opts = {});
+[[nodiscard]] Array<u8> gzip_compress(ByteRef src, const GzipOptions& opts = {},
+                                      Allocator* alloc = nullptr);
 [[nodiscard]] inline Array<u8> gzip_compress(ByteRef src, i32 level, Allocator* alloc = nullptr) {
     GzipOptions opts{};
     opts.level = level;
-    opts.allocator = alloc;
-    return gzip_compress(src, opts);
+    return gzip_compress(src, opts, alloc);
 }
-[[nodiscard]] Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts, MutByteRef dst);
-[[nodiscard]] inline Result<usize> gzip_compress_into(ByteRef src, MutByteRef dst) {
-    return gzip_compress_into(src, GzipOptions{}, dst);
+[[nodiscard]] Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts,
+                                               MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] inline Result<usize> gzip_compress_into(ByteRef src, MutByteRef dst,
+                                                      Allocator* scratch_alloc = nullptr) {
+    return gzip_compress_into(src, GzipOptions{}, dst, scratch_alloc);
 }
 
 // RFC 1952 GZIP decompression.
-// Supports concatenated multi-member GZIP streams, optional FEXTRA/FNAME/FCOMMENT/FHCRC,
-// CRC-32 and ISIZE verification, and decompression bomb protection via opts.max_output_bytes.
-[[nodiscard]] Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts = {});
+[[nodiscard]] Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts = {},
+                                                Allocator* alloc = nullptr);
 [[nodiscard]] Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
 
 } // namespace keel::compress

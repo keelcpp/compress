@@ -403,9 +403,9 @@ Result<Array<u8>> lz4_decompress_block(ByteRef src, usize max_output_bytes, Allo
 // ---------------------------------------------------------------------------
 // LZ4 Frame Format (Official Spec v1.6.4)
 // ---------------------------------------------------------------------------
-Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts) {
-    Allocator* alloc = opts.allocator ? opts.allocator : default_allocator();
-    Array<u8> out(alloc);
+Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts, Allocator* alloc) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Array<u8> out(dst_alloc);
     out.reserve(src.size() + 64u);
 
     // 1. Magic number
@@ -433,8 +433,9 @@ Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts) {
     usize pos = 0u;
     while (pos < src.size()) {
         const usize chunk_len = keel::min<usize>(src.size() - pos, max_blk);
-        const ArrayRef<u8> chunk = src.slice(pos, chunk_len);
-        Array<u8> comp = lz4_compress_block(chunk, alloc);
+        const ByteRef chunk = src.slice(pos, chunk_len);
+        ArenaTemp blk_scratch = get_scratch(dst_alloc);
+        Array<u8> comp = lz4_compress_block(chunk, blk_scratch.allocator());
 
         if (comp.size() < chunk_len) {
             push_le32(out, as<u32>(comp.size()));
@@ -461,11 +462,10 @@ Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts) {
     return out;
 }
 
-Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts, MutByteRef dst) {
-    ArenaTemp scratch = get_scratch(opts.allocator);
-    Lz4FrameOptions sopts = opts;
-    sopts.allocator = scratch.allocator();
-    Array<u8> comp = lz4_frame_compress(src, sopts);
+Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts,
+                                      MutByteRef dst, Allocator* scratch_alloc) {
+    ArenaTemp scratch = get_scratch(scratch_alloc);
+    Array<u8> comp = lz4_frame_compress(src, opts, scratch.allocator());
     if (comp.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
@@ -475,13 +475,13 @@ Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts, 
     return comp.size();
 }
 
-Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts) {
+Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
     if (src.size() < 4u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
 
-    Allocator* alloc = opts.allocator ? opts.allocator : default_allocator();
-    Array<u8> out(alloc);
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Array<u8> out(dst_alloc);
     usize pos = 0u;
     bool decoded_any_frame = false;
 
@@ -627,8 +627,7 @@ Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* 
     InflateOptions opts{};
     opts.expected_size_hint = dst.size();
     opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    opts.allocator = scratch.allocator();
-    KEEL_TRY_ASSIGN(Array<u8> dec, lz4_frame_decompress(src, opts));
+    KEEL_TRY_ASSIGN(Array<u8> dec, lz4_frame_decompress(src, opts, scratch.allocator()));
     if (dec.size() > dst.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }

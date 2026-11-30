@@ -55,13 +55,16 @@ public:
     [[nodiscard]] static Result<ZipReader> open(const ByteReader& reader, Allocator* alloc = nullptr);
 
     [[nodiscard]] usize entry_count() const noexcept { return m_entries.size(); }
+    [[nodiscard]] ArrayRef<ZipEntry> entries() const noexcept { return m_entries.as_ref(); }
     [[nodiscard]] const ZipEntry& entry(usize index) const noexcept { return m_entries[index]; }
     [[nodiscard]] StringRef comment() const noexcept { return m_comment.as_ref(); }
 
     [[nodiscard]] Optional<usize> find(StringRef name) const noexcept;
 
-    [[nodiscard]] Result<Array<u8>> extract(usize index, const InflateOptions& opts = {}) const;
-    [[nodiscard]] Result<Array<u8>> extract(StringRef name, const InflateOptions& opts = {}) const;
+    [[nodiscard]] Result<Array<u8>> extract(usize index, const InflateOptions& opts = {},
+                                            Allocator* alloc = nullptr) const;
+    [[nodiscard]] Result<Array<u8>> extract(StringRef name, const InflateOptions& opts = {},
+                                            Allocator* alloc = nullptr) const;
 
 private:
     ByteRef m_archive{};
@@ -85,10 +88,10 @@ public:
 
     // Adds a file entry. level <= 0 stores uncompressed; level 1..9 uses Deflate
     // (automatically falling back to Store if Deflate does not shrink the payload).
-    Error add_file(StringRef name, ByteRef data, i32 level = 6);
+    [[nodiscard]] Error add_file(StringRef name, ByteRef data, i32 level = 6);
 
     // Adds a directory entry (appends trailing '/' if not already present).
-    Error add_directory(StringRef name);
+    [[nodiscard]] Error add_directory(StringRef name);
 
     // Writes the Central Directory and EOCD record, returning the complete .zip archive.
     [[nodiscard]] Array<u8> finish(StringRef comment = {});

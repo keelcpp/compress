@@ -280,7 +280,7 @@ Optional<usize> ZipReader::find(StringRef name) const noexcept {
     return Optional<usize>{};
 }
 
-Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts) const {
+Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts, Allocator* alloc) const {
     if (index >= m_entries.size()) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
@@ -295,7 +295,7 @@ Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts) co
         return ErrorCode::OutOfRange;
     }
 
-    Allocator* dst_alloc = opts.allocator ? opts.allocator : m_alloc;
+    Allocator* dst_alloc = alloc ? alloc : m_alloc;
     ArenaTemp scratch = get_scratch(dst_alloc);
     ByteRef payload{};
 
@@ -357,9 +357,8 @@ Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts) co
         out.append(payload);
     } else if (e.method == as<u16>(ZipMethod::Deflate)) {
         InflateOptions io = opts;
-        io.allocator = dst_alloc;
         if (io.expected_size_hint == 0u) io.expected_size_hint = as<usize>(e.uncompressed_size);
-        KEEL_TRY_ASSIGN(out, inflate_raw(payload, io));
+        KEEL_TRY_ASSIGN(out, inflate_raw(payload, io, dst_alloc));
     } else {
         return ErrorCode::NotSupported;
     }
@@ -373,12 +372,12 @@ Result<Array<u8>> ZipReader::extract(usize index, const InflateOptions& opts) co
     return out;
 }
 
-Result<Array<u8>> ZipReader::extract(StringRef name, const InflateOptions& opts) const {
+Result<Array<u8>> ZipReader::extract(StringRef name, const InflateOptions& opts, Allocator* alloc) const {
     auto idx = find(name);
     if (!idx.has_value()) [[unlikely]] {
         return ErrorCode::NotFound;
     }
-    return extract(*idx, opts);
+    return extract(*idx, opts, alloc);
 }
 
 // ---------------------------------------------------------------------------
@@ -399,11 +398,12 @@ Error ZipWriter::add_file(StringRef name, ByteRef data, i32 level) {
 
     const u32 crc = crc32(data);
     u16 method = as<u16>(ZipMethod::Store);
-    Array<u8> deflated(m_alloc);
-    ArrayRef<u8> payload = data;
+    ArenaTemp scratch = get_scratch(m_alloc);
+    Array<u8> deflated(scratch.allocator());
+    ByteRef payload = data;
 
     if (level > 0 && !data.empty()) {
-        deflated = deflate_raw(data, level, m_alloc);
+        deflated = deflate_raw(data, level, scratch.allocator());
         if (deflated.size() < data.size()) {
             method = as<u16>(ZipMethod::Deflate);
             payload = deflated.as_ref();
@@ -449,13 +449,14 @@ Error ZipWriter::add_file(StringRef name, ByteRef data, i32 level) {
 Error ZipWriter::add_directory(StringRef name) {
     if (name.empty()) return ErrorCode::InvalidArgument;
     if (name.data()[name.size() - 1u] == '/') {
-        return add_file(name, ArrayRef<u8>{}, 0);
+        return add_file(name, ByteRef{}, 0);
     }
-    String dir(m_alloc);
+    ArenaTemp scratch = get_scratch(m_alloc);
+    String dir(scratch.allocator());
     dir.reserve(name.size() + 1u);
     dir.append(name);
     dir.push_back('/');
-    return add_file(dir.as_ref(), ArrayRef<u8>{}, 0);
+    return add_file(dir.as_ref(), ByteRef{}, 0);
 }
 
 Array<u8> ZipWriter::finish(StringRef comment) {
