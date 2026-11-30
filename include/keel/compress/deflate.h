@@ -18,6 +18,11 @@ struct InflateOptions {
 struct InflateResult {
     Array<u8> data;
     usize consumed = 0u;
+
+    InflateResult() noexcept = default;
+    explicit InflateResult(Allocator* alloc) noexcept : data(alloc) {}
+    InflateResult(Array<u8> data_in, usize consumed_in) noexcept
+        : data(keel::move(data_in)), consumed(consumed_in) {}
 };
 
 // Worst-case compressed byte size for RFC 1951 raw Deflate (stored-block fallback).
@@ -43,27 +48,27 @@ struct InflateResult {
                                                    Allocator* alloc = nullptr);
 
 // Decompresses raw Deflate stream directly into caller-provided `dst` (returns bytes written, or OutOfRange if `dst` is too small).
-[[nodiscard]] Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr);
 
 // RFC 1951 raw Deflate compression.
 [[nodiscard]] Array<u8> deflate_raw(ByteRef src, i32 level = 6, Allocator* alloc = nullptr);
 
 // Compresses raw Deflate directly into caller-provided `dst` (returns bytes written, or OutOfRange if `dst` is too small).
-[[nodiscard]] Result<usize> deflate_raw_into(ByteRef src, i32 level, MutByteRef dst, Allocator* scratch_alloc = nullptr);
-[[nodiscard]] inline Result<usize> deflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr) {
-    return deflate_raw_into(src, 6, dst, scratch_alloc);
+[[nodiscard]] Result<usize> deflate_raw_into(ByteRef src, i32 level, MutByteRef dst, Allocator* alloc = nullptr);
+[[nodiscard]] inline Result<usize> deflate_raw_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr) {
+    return deflate_raw_into(src, 6, dst, alloc);
 }
 
 // RFC 1950 ZLIB stream decompression (2-byte header + Deflate payload + 4-byte Adler-32).
 [[nodiscard]] Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts = {},
                                                 Allocator* alloc = nullptr);
-[[nodiscard]] Result<usize> zlib_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] Result<usize> zlib_decompress_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr);
 
 // RFC 1950 ZLIB stream compression (2-byte header + Deflate payload + 4-byte big-endian Adler-32).
 [[nodiscard]] Array<u8> zlib_compress(ByteRef src, i32 level = 6, Allocator* alloc = nullptr);
-[[nodiscard]] Result<usize> zlib_compress_into(ByteRef src, i32 level, MutByteRef dst, Allocator* scratch_alloc = nullptr);
-[[nodiscard]] inline Result<usize> zlib_compress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr) {
-    return zlib_compress_into(src, 6, dst, scratch_alloc);
+[[nodiscard]] Result<usize> zlib_compress_into(ByteRef src, i32 level, MutByteRef dst, Allocator* alloc = nullptr);
+[[nodiscard]] inline Result<usize> zlib_compress_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr) {
+    return zlib_compress_into(src, 6, dst, alloc);
 }
 
 // ---------------------------------------------------------------------------

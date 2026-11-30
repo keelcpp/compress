@@ -45,14 +45,14 @@ struct Lz4FrameOptions {
 [[nodiscard]] Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts = {},
                                            Allocator* alloc = nullptr);
 [[nodiscard]] Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts,
-                                                    MutByteRef dst, Allocator* scratch_alloc = nullptr);
+                                                    MutByteRef dst, Allocator* alloc = nullptr);
 [[nodiscard]] inline Result<usize> lz4_frame_compress_into(ByteRef src, MutByteRef dst,
-                                                           Allocator* scratch_alloc = nullptr) {
-    return lz4_frame_compress_into(src, Lz4FrameOptions{}, dst, scratch_alloc);
+                                                           Allocator* alloc = nullptr) {
+    return lz4_frame_compress_into(src, Lz4FrameOptions{}, dst, alloc);
 }
 
 [[nodiscard]] Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts = {},
                                                      Allocator* alloc = nullptr);
-[[nodiscard]] Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr);
 
 } // namespace keel::compress

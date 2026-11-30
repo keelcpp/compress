@@ -25,6 +25,9 @@ struct ZipEntry {
     u64 uncompressed_size = 0u;
     u64 local_header_offset = 0u;
 
+    ZipEntry() noexcept = default;
+    explicit ZipEntry(Allocator* alloc) noexcept : name(alloc) {}
+
     [[nodiscard]] bool is_directory() const noexcept {
         return !name.empty() && name[name.size() - 1u] == '/';
     }
@@ -55,9 +58,9 @@ public:
     [[nodiscard]] static Result<ZipReader> open(const ByteReader& reader, Allocator* alloc = nullptr);
 
     [[nodiscard]] usize entry_count() const noexcept { return m_entries.size(); }
-    [[nodiscard]] ArrayRef<ZipEntry> entries() const noexcept { return m_entries.as_ref(); }
-    [[nodiscard]] const ZipEntry& entry(usize index) const noexcept { return m_entries[index]; }
-    [[nodiscard]] StringRef comment() const noexcept { return m_comment.as_ref(); }
+    [[nodiscard]] ArrayRef<ZipEntry> entries() const noexcept KEEL_LIFETIMEBOUND { return m_entries.as_ref(); }
+    [[nodiscard]] const ZipEntry& entry(usize index) const noexcept KEEL_LIFETIMEBOUND { return m_entries[index]; }
+    [[nodiscard]] StringRef comment() const noexcept KEEL_LIFETIMEBOUND { return m_comment.as_ref(); }
 
     [[nodiscard]] Optional<usize> find(StringRef name) const noexcept;
 

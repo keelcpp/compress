@@ -28,6 +28,10 @@ struct GzipHeader {
     String comment;
     Array<u8> extra;
     usize header_bytes = 0u;
+
+    GzipHeader() noexcept = default;
+    explicit GzipHeader(Allocator* alloc) noexcept
+        : filename(alloc), comment(alloc), extra(alloc) {}
 };
 
 // Parses the RFC 1952 GZIP header of the first member (validating magic, CM, reserved flags, and optional FHCRC).
@@ -42,15 +46,15 @@ struct GzipHeader {
     return gzip_compress(src, opts, alloc);
 }
 [[nodiscard]] Result<usize> gzip_compress_into(ByteRef src, const GzipOptions& opts,
-                                               MutByteRef dst, Allocator* scratch_alloc = nullptr);
+                                               MutByteRef dst, Allocator* alloc = nullptr);
 [[nodiscard]] inline Result<usize> gzip_compress_into(ByteRef src, MutByteRef dst,
-                                                      Allocator* scratch_alloc = nullptr) {
-    return gzip_compress_into(src, GzipOptions{}, dst, scratch_alloc);
+                                                      Allocator* alloc = nullptr) {
+    return gzip_compress_into(src, GzipOptions{}, dst, alloc);
 }
 
 // RFC 1952 GZIP decompression.
 [[nodiscard]] Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts = {},
                                                 Allocator* alloc = nullptr);
-[[nodiscard]] Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc = nullptr);
+[[nodiscard]] Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* alloc = nullptr);
 
 } // namespace keel::compress
