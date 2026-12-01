@@ -3,7 +3,7 @@
 # 2. When compiled standalone with `/showIncludes` (MSVC) or `-H` (Clang/GCC), do not transitively include
 #    any system header outside `<cstddef> + <cstdint> + <exception> + <initializer_list> + <new>` (and upstream KEEL_DEP_INC_DIRS).
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
 if(NOT DEFINED KEEL_INCLUDE_DIR)
     message(FATAL_ERROR "KEEL_INCLUDE_DIR must be passed to CheckHeaderPurity.cmake")
