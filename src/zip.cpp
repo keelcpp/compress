@@ -553,12 +553,12 @@ Error ZipReader::extract_to_file(usize index, StringRef dest_path, const ZipExtr
         return write_fn(payload);
     }
     if (e.method == as<u16>(ZipMethod::Deflate)) {
-        // Fast zero-malloc path in thread-local scratch arena for files <= 8 MiB (+280B wildcard slack!)
+        // Fast zero-malloc path in thread-local scratch arena for files <= 8 MiB (+288B wildcard slack!)
         if (uncomp_len <= 8ULL * 1024u * 1024u) {
-            u8* buf = scratch.arena().try_alloc_array<u8>(uncomp_len + 280u);
+            u8* buf = scratch.arena().try_alloc_array<u8>(uncomp_len + 288u);
             if (buf != nullptr) {
                 u8* dst_ptr = buf;
-                usize cap = uncomp_len + 280u;
+                usize cap = uncomp_len + 288u;
                 usize wp = 0u;
                 const ErrorCode ec = [&]() -> ErrorCode {
                     // Enforce exact upper bound `uncomp_len` while giving 280B physical slack for fast loop!
@@ -720,12 +720,12 @@ Error ZipReader::extract_all_to_dir(StringRef dest_dir, const ZipExtractOptions&
             return write_out(payload);
         }
 
-        // Deflate: use zero-malloc worker scratch buffer (+280B fast-loop wildcard slack) for <= 8 MiB entries
+        // Deflate: use zero-malloc worker scratch buffer (+288B fast-loop wildcard slack) for <= 8 MiB entries
         if (uncomp_len <= 8ULL * 1024u * 1024u) {
-            u8* buf = worker_scratch.arena().try_alloc_array<u8>(uncomp_len + 280u);
+            u8* buf = worker_scratch.arena().try_alloc_array<u8>(uncomp_len + 288u);
             if (buf != nullptr) {
                 usize written = 0u;
-                const usize dec_cap = (uncomp_len == 0u) ? 0u : (uncomp_len + 280u);
+                const usize dec_cap = (uncomp_len == 0u) ? 0u : (uncomp_len + 288u);
                 const ErrorCode ec = detail::inflate_raw_into_fast(
                     payload, buf, dec_cap, &written, nullptr, worker_scratch.allocator());
                 if (ec != ErrorCode::Ok) [[unlikely]] {

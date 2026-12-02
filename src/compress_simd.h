@@ -5,8 +5,27 @@
 #include "keel/error.h"
 #include "keel/memory.h"
 #include "keel/ref.h"
+#include "keel/sysinfo.h"
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#define KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH 1
+#define KEEL_COMPRESS_TARGET_AVX2_BMI2 __attribute__((target("avx2,bmi,bmi2,lzcnt")))
+#define KEEL_COMPRESS_FORCE_INLINE __attribute__((always_inline)) inline
+#else
+#define KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH 0
+#define KEEL_COMPRESS_FORCE_INLINE inline
+#endif
 
 namespace keel::compress::detail {
+
+[[nodiscard]] inline bool cpu_has_x86_avx2_bmi2() noexcept {
+#if KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH && defined(KEEL_COMPRESS_WITH_HIGHWAY)
+    const CpuFeatures& f = sys_cpu_features();
+    return f.avx2 && f.bmi1 && f.bmi2 && f.lzcnt;
+#else
+    return false;
+#endif
+}
 
 // Direct raw-pointer Deflate decompressor (zero output heap allocations, zero extra mem_copy).
 [[nodiscard]] ErrorCode inflate_raw_into_fast(ByteRef src, u8* dst, usize dst_cap,

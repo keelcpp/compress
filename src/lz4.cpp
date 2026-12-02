@@ -18,8 +18,11 @@ constexpr usize kMinMatch = 4u;
 constexpr usize kLastLiterals = 5u;
 constexpr usize kMfLimit = 12u;
 constexpr usize kMaxDist = 65535u;
-constexpr u32 kHashLog = 14u;
-constexpr usize kHashTableSize = usize{1u} << kHashLog;
+// 8192 entries: 16 KiB for u16 (<=64KB) and 32 KiB for u32 (>64KB) — fits inside 32 KiB L1d cache!
+constexpr u32 kHashLogU16 = 13u;
+constexpr usize kHashSizeU16 = usize{1u} << kHashLogU16;
+constexpr u32 kHashLogU32 = 13u;
+constexpr usize kHashSizeU32 = usize{1u} << kHashLogU32;
 constexpr u32 kSkipTrigger = 6u;
 
 inline void push_le32(Array<u8>& out, u32 v) {
@@ -34,14 +37,13 @@ inline void push_le64(Array<u8>& out, u64 v) {
     out.append(ByteRef(tmp, 8u));
 }
 
-// 5-byte multiplicative hash (matches liblz4 64-bit hash quality on structured/text inputs)
-[[nodiscard]] inline usize lz4_hash5(u64 seq) noexcept {
+[[nodiscard]] KEEL_COMPRESS_FORCE_INLINE usize lz4_hash5(u64 seq, u32 hash_log) noexcept {
     constexpr u64 kPrime5Bytes = 889523592379ULL;
-    return as<usize>(((seq << 24u) * kPrime5Bytes) >> (64u - kHashLog));
+    return as<usize>(((seq << 24u) * kPrime5Bytes) >> (64u - hash_log));
 }
 
-[[nodiscard]] inline usize lz4_hash4(u32 v) noexcept {
-    return as<usize>((v * 2654435761u) >> (32u - kHashLog));
+[[nodiscard]] KEEL_COMPRESS_FORCE_INLINE usize lz4_hash4(u32 v, u32 hash_log) noexcept {
+    return as<usize>((v * 2654435761u) >> (32u - hash_log));
 }
 
 usize block_max_bytes(Lz4BlockSize bs) noexcept {
@@ -54,9 +56,7 @@ usize block_max_bytes(Lz4BlockSize bs) noexcept {
     return 4u * 1024u * 1024u;
 }
 
-// Fast LZ4 compressor parameterized on PosT (u16 for <=64KB L1d-resident table, u32 otherwise)
-// and CheckedOut (false when dst.size() >= lz4_compress_bound(src.size()), eliminating all output bounds branches).
-template <typename PosT, bool CheckedOut>
+template <typename PosT, u32 HashLog, bool CheckedOut>
 Result<usize> lz4_compress_core(const u8* ip, usize len, u8* op_base, usize cap, PosT* table) noexcept {
     u8* op = op_base;
     u8* const op_end = op_base + cap;
@@ -64,45 +64,49 @@ Result<usize> lz4_compress_core(const u8* ip, usize len, u8* op_base, usize cap,
     const usize mf_limit = len - kMfLimit;
     const usize match_limit = len - kLastLiterals;
 
+    auto hash_seq = [&](const u8* p) noexcept -> usize {
+        if constexpr (sizeof(PosT) == 2u) {
+            return lz4_hash4(read_le32(p), HashLog);
+        } else {
+            return lz4_hash5(read_le64(p), HashLog);
+        }
+    };
+
     usize anchor = 0u;
     usize pos = 0u;
-    if constexpr (sizeof(PosT) == 2u) {
-        table[lz4_hash4(read_le32(ip))] = as<PosT>(0u);
-    } else {
-        table[lz4_hash5(read_le64(ip))] = as<PosT>(0u);
-    }
+    table[hash_seq(ip)] = as<PosT>(0u);
     ++pos;
 
     u32 search_match_nb = 1u << kSkipTrigger;
+    usize next_h = hash_seq(ip + pos);
 
     while (pos <= mf_limit) {
         usize ref = 0u;
         u32 cur_val = 0u;
 
-        // Fast match-finding inner loop with step acceleration on incompressible spans
+        // Pipelined match-finding loop: prefetches next hash index before branch check to hide L1d latency
         while (true) {
             const usize step = as<usize>(search_match_nb >> kSkipTrigger);
             ++search_match_nb;
+            const usize next_pos = pos + step;
 
             cur_val = read_le32(ip + pos);
-            usize h = 0u;
-            if constexpr (sizeof(PosT) == 2u) {
-                h = lz4_hash4(cur_val);
-            } else {
-                h = lz4_hash5(read_le64(ip + pos));
-            }
+            const usize h = next_h;
             ref = as<usize>(table[h]);
             table[h] = as<PosT>(pos);
+
+            if (next_pos <= mf_limit) [[likely]] {
+                next_h = hash_seq(ip + next_pos);
+            }
 
             const usize dist = pos - ref;
             if (dist > 0u && dist <= kMaxDist && read_le32(ip + ref) == cur_val) {
                 break;
             }
-            pos += step;
-            if (pos > mf_limit) goto emit_last_literals;
+            if (next_pos > mf_limit) goto emit_last_literals;
+            pos = next_pos;
         }
 
-        // Extend backwards into skipped bytes if matching
         while (pos > anchor && ref > 0u && ip[pos - 1u] == ip[ref - 1u]) [[unlikely]] {
             --pos;
             --ref;
@@ -140,10 +144,13 @@ Result<usize> lz4_compress_core(const u8* ip, usize len, u8* op_base, usize cap,
             *token_ptr = as<u8>(lit_len << 4u);
         }
 
-        // Copy literals (wildcard 16B store when unchecked & room available)
         if constexpr (!CheckedOut) {
-            if (lit_len <= 16u && as<usize>(op_end - op) >= 16u) {
+            // Unchecked mode guarantees op_end - op >= lit_len + 16 near sequence interior
+            if (lit_len <= 16u && as<usize>(op_end - op) >= 16u) [[likely]] {
                 mem_copy(op, ip + anchor, 16u);
+            } else if (lit_len <= 32u && as<usize>(op_end - op) >= 32u) {
+                mem_copy(op, ip + anchor, 16u);
+                mem_copy(op + 16u, ip + anchor + 16u, 16u);
             } else if (lit_len > 0u) {
                 mem_copy(op, ip + anchor, lit_len);
             }
@@ -154,11 +161,9 @@ Result<usize> lz4_compress_core(const u8* ip, usize len, u8* op_base, usize cap,
         }
         op += lit_len;
 
-        // Write little-endian 16-bit offset
         write_le16(op, as<u16>(dist));
         op += 2u;
 
-        // Encode match length
         if (ml_code >= 15u) {
             *token_ptr = as<u8>(*token_ptr | 0x0Fu);
             usize rem = ml_code - 15u;
@@ -175,12 +180,8 @@ Result<usize> lz4_compress_core(const u8* ip, usize len, u8* op_base, usize cap,
         anchor = pos;
         if (pos > mf_limit) break;
 
-        // Seed hash table at pos - 2 for chained back-references
-        if constexpr (sizeof(PosT) == 2u) {
-            table[lz4_hash4(read_le32(ip + pos - 2u))] = as<PosT>(pos - 2u);
-        } else {
-            table[lz4_hash5(read_le64(ip + pos - 2u))] = as<PosT>(pos - 2u);
-        }
+        table[hash_seq(ip + pos - 2u)] = as<PosT>(pos - 2u);
+        next_h = hash_seq(ip + pos);
     }
 
 emit_last_literals:
@@ -209,63 +210,86 @@ emit_last_literals:
     return as<usize>(op - op_base);
 }
 
-// Raw-pointer LZ4 block decompressor supporting an optional prior dictionary prefix `[dict_base .. dst_start)`.
-Result<usize> lz4_decompress_raw_ptr(const u8* src, usize src_len,
-                                     u8* dict_base, u8* dst_start, usize dst_cap) noexcept {
+// Fast LZ4 block decompressor using branchless offset<8 expansion + inline 16B/32B/64B wildcard copies.
+KEEL_COMPRESS_FORCE_INLINE Result<usize> lz4_decompress_raw_ptr_impl(const u8* src, usize src_len,
+                                                                     u8* dict_base, u8* dst_start,
+                                                                     usize dst_cap) noexcept {
+    static constexpr u32 kInc32[8] = {0u, 1u, 2u, 1u, 4u, 4u, 4u, 4u};
+    static constexpr isize kDec64[8] = {0, 0, 0, -1, 0, 1, 2, 3};
+
     const u8* ip = src;
     const u8* const ip_end = src + src_len;
     u8* op = dst_start;
     u8* const op_end = dst_start + dst_cap;
 
-    // Fast loop: requires >= 18 bytes remaining in input and >= 36 bytes remaining in output.
-    if (src_len >= 18u && dst_cap >= 36u) {
-        const u8* const ip_fast_limit = ip_end - 18u;
-        u8* const op_fast_limit = op_end - 36u;
+    // Fast loop: >= 24 bytes input slack and >= 64 bytes output slack
+    if (src_len >= 24u && dst_cap >= 64u) {
+        const u8* const ip_fast_limit = ip_end - 24u;
+        u8* const op_fast_limit = op_end - 64u;
 
         while (ip <= ip_fast_limit && op <= op_fast_limit) {
             const u8 token = *ip++;
             usize lit_len = as<usize>(token >> 4u);
             const usize ml_code = as<usize>(token & 0x0Fu);
+            usize offset = 0u;
 
             if (lit_len < 15u) [[likely]] {
-                // Unconditional 16-byte literal copy (ip_end - ip >= 17, op_end - op >= 36)
+                // Unconditional 16-byte literal copy (`op_end - op >= 64`)
                 mem_copy(op, ip, 16u);
                 op += lit_len;
                 ip += lit_len;
+                offset = as<usize>(read_le16(ip));
+                ip += 2u;
+
+                // Combined hottest shortcut: lit_len < 15 && ml_code < 15 && offset >= 18 (`op_end - op >= 50` guaranteed!)
+                if ((ml_code < 15u) && (offset >= 18u) && (offset <= as<usize>(op - dict_base))) [[likely]] {
+                    const u8* const msrc = op - offset;
+                    mem_copy(op, msrc, 16u);
+                    write_le16(op + 16u, read_le16(msrc + 16u));
+                    op += ml_code + kMinMatch;
+                    continue;
+                }
+                if (offset == 0u || offset > as<usize>(op - dict_base)) [[unlikely]] {
+                    return ErrorCode::InvalidData;
+                }
             } else {
-                u8 b = 255u;
-                while (b == 255u) {
-                    if (ip >= ip_end) [[unlikely]] return ErrorCode::EndOfFile;
-                    b = *ip++;
-                    if (lit_len > Limits<usize>::kMax - as<usize>(b)) [[unlikely]] return ErrorCode::OutOfRange;
-                    lit_len += as<usize>(b);
+                // First extra byte is guaranteed in bounds (`ip_end - ip >= 23`)
+                u8 b = *ip++;
+                lit_len += as<usize>(b);
+                if (b == 255u) [[unlikely]] {
+                    while (b == 255u) {
+                        if (ip >= ip_end) [[unlikely]] return ErrorCode::EndOfFile;
+                        b = *ip++;
+                        if (lit_len > Limits<usize>::kMax - as<usize>(b)) [[unlikely]] return ErrorCode::OutOfRange;
+                        lit_len += as<usize>(b);
+                    }
                 }
                 if (lit_len > as<usize>(ip_end - ip)) [[unlikely]] return ErrorCode::EndOfFile;
                 if (lit_len > as<usize>(op_end - op)) [[unlikely]] return ErrorCode::OutOfRange;
-                mem_copy(op, ip, lit_len);
+                if (lit_len <= 32u && as<usize>(op_end - op) >= 32u && as<usize>(ip_end - ip) >= 32u) [[likely]] {
+                    mem_copy(op, ip, 32u);
+                } else {
+                    mem_copy(op, ip, lit_len);
+                }
                 op += lit_len;
                 ip += lit_len;
                 if (ip == ip_end) return as<usize>(op - dst_start);
                 if (as<usize>(ip_end - ip) < 2u) [[unlikely]] return ErrorCode::EndOfFile;
+
+                offset = as<usize>(read_le16(ip));
+                ip += 2u;
+                if (offset == 0u || offset > as<usize>(op - dict_base)) [[unlikely]] {
+                    return ErrorCode::InvalidData;
+                }
             }
 
-            // Read 16-bit offset (ip_end - ip >= 2 guaranteed here)
-            const usize offset = as<usize>(read_le16(ip));
-            ip += 2u;
-            if (offset == 0u || offset > as<usize>(op - dict_base)) [[unlikely]] {
-                return ErrorCode::InvalidData;
-            }
-
-            if (ml_code < 15u && offset >= 20u && as<usize>(op_end - op) >= 20u) [[likely]] {
-                // Fast non-overlapping short match (4..18 bytes): 16B + 4B unconditional copy!
-                const u8* const match_src = op - offset;
-                mem_copy(op, match_src, 16u);
-                write_le32(op + 16u, read_le32(match_src + 16u));
-                op += ml_code + kMinMatch;
-            } else {
-                usize match_len = ml_code + kMinMatch;
-                if (ml_code == 15u) {
-                    u8 b = 255u;
+            const u8* match_src = op - offset;
+            usize match_len = ml_code + kMinMatch;
+            if (ml_code == 15u) {
+                if (ip >= ip_end) [[unlikely]] return ErrorCode::EndOfFile;
+                u8 b = *ip++;
+                match_len += as<usize>(b);
+                if (b == 255u) [[unlikely]] {
                     while (b == 255u) {
                         if (ip >= ip_end) [[unlikely]] return ErrorCode::EndOfFile;
                         b = *ip++;
@@ -273,16 +297,43 @@ Result<usize> lz4_decompress_raw_ptr(const u8* src, usize src_len,
                         match_len += as<usize>(b);
                     }
                 }
-                if (match_len > as<usize>(op_end - op)) [[unlikely]] {
-                    return ErrorCode::OutOfRange;
-                }
-                if (as<usize>(op_end - op) >= match_len + 16u) [[likely]] {
-                    detail::copy_lz_match_wild16(op, offset, match_len);
+            }
+
+            if (match_len > as<usize>(op_end - op)) [[unlikely]] {
+                return ErrorCode::OutOfRange;
+            }
+
+            // Non-overlapping medium/long match (`offset >= match_len`; require `offset >= wildcard_width` so memcpy never overlaps!)
+            if (offset >= match_len) [[likely]] {
+                if (offset >= 32u && match_len <= 32u && as<usize>(op_end - op) >= 32u) [[likely]] {
+                    mem_copy(op, match_src, 32u);
+                } else if (offset >= 64u && match_len <= 64u && as<usize>(op_end - op) >= 64u) [[likely]] {
+                    mem_copy(op, match_src, 32u);
+                    mem_copy(op + 32u, match_src + 32u, 32u);
                 } else {
-                    detail::copy_lz_match_exact(op, offset, match_len);
+                    mem_copy(op, match_src, match_len);
                 }
                 op += match_len;
+                continue;
             }
+
+            // Overlapping short-offset match (`offset < match_len`)
+            if (offset < 8u && as<usize>(op_end - op) >= 18u && match_len <= 18u) {
+                op[0] = match_src[0];
+                op[1] = match_src[1];
+                op[2] = match_src[2];
+                op[3] = match_src[3];
+                match_src += kInc32[offset];
+                write_le32(op + 4u, read_le32(match_src));
+                match_src -= kDec64[offset];
+                write_le64(op + 8u, read_le64(match_src));
+                write_le16(op + 16u, read_le16(match_src + 8u));
+                op += match_len;
+                continue;
+            }
+
+            detail::copy_lz_match_exact(op, offset, match_len);
+            op += match_len;
         }
     }
 
@@ -308,7 +359,6 @@ Result<usize> lz4_decompress_raw_ptr(const u8* src, usize src_len,
             ip += lit_len;
         }
 
-        // Last sequence in an LZ4 block ends right after literals
         if (ip == ip_end) break;
 
         if (as<usize>(ip_end - ip) < 2u) [[unlikely]] return ErrorCode::EndOfFile;
@@ -337,7 +387,24 @@ Result<usize> lz4_decompress_raw_ptr(const u8* src, usize src_len,
     return as<usize>(op - dst_start);
 }
 
-// Growing decompression into `Array<u8>` when output size is not fixed in advance.
+#if KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH
+KEEL_COMPRESS_TARGET_AVX2_BMI2 Result<usize> lz4_decompress_raw_ptr_avx2(const u8* src, usize src_len,
+                                                                         u8* dict_base, u8* dst_start,
+                                                                         usize dst_cap) noexcept {
+    return lz4_decompress_raw_ptr_impl(src, src_len, dict_base, dst_start, dst_cap);
+}
+#endif
+
+Result<usize> lz4_decompress_raw_ptr(const u8* src, usize src_len,
+                                     u8* dict_base, u8* dst_start, usize dst_cap) noexcept {
+#if KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH
+    if (detail::cpu_has_x86_avx2_bmi2()) [[likely]] {
+        return lz4_decompress_raw_ptr_avx2(src, src_len, dict_base, dst_start, dst_cap);
+    }
+#endif
+    return lz4_decompress_raw_ptr_impl(src, src_len, dict_base, dst_start, dst_cap);
+}
+
 ErrorCode lz4_decompress_block_grow(ByteRef src, Array<u8>& out,
                                     usize max_output_bytes, usize dict_base_size) {
     const usize start_out = out.size();
@@ -345,22 +412,22 @@ ErrorCode lz4_decompress_block_grow(ByteRef src, Array<u8>& out,
         ? ((start_out <= max_output_bytes) ? (max_output_bytes - start_out) : 0u)
         : Limits<usize>::kMax;
 
-    // Fast path when max_output_bytes is reasonably bounded (e.g. frame block <= 4 MiB or caller hint <= 16 MiB):
-    // decode in a single pass via scratch/direct buffer without per-token reallocations!
-    if (max_output_bytes > 0u && rem_max <= 16ULL * 1024u * 1024u && dict_base_size == start_out) {
-        ArenaTemp scratch = get_scratch(out.allocator());
-        u8* tmp = scratch.arena().try_alloc_array<u8>(rem_max);
-        if (tmp != nullptr) {
-            auto res = lz4_decompress_raw_ptr(src.data(), src.size(), tmp, tmp, rem_max);
-            if (res.is_err()) return res.error().code;
-            if (res.value() > 0u) {
-                out.append(ByteRef(tmp, res.value()));
-            }
-            return ErrorCode::Ok;
+    // Direct decode into `out` when `rem_max <= 16 MiB` (eliminates intermediate scratch buffer + mem_copy!)
+    if (max_output_bytes > 0u && rem_max > 0u && rem_max <= 16ULL * 1024u * 1024u) {
+        out.resize(start_out + rem_max);
+        u8* const base = out.data();
+        auto res = lz4_decompress_raw_ptr(src.data(), src.size(),
+                                          base + dict_base_size,
+                                          base + start_out,
+                                          rem_max);
+        if (res.is_err()) {
+            out.resize(start_out);
+            return res.error().code;
         }
+        out.resize(start_out + res.value());
+        return ErrorCode::Ok;
     }
 
-    // General streaming/dependent-block fallback
     const u8* ip = src.data();
     const usize src_len = src.size();
     usize pos = 0u;
@@ -413,7 +480,6 @@ ErrorCode lz4_decompress_block_grow(ByteRef src, Array<u8>& out,
         if (exceeds_cap(match_len)) [[unlikely]] return ErrorCode::OutOfRange;
         const usize old_size = out.size();
         if (offset >= match_len) {
-            out.reserve(old_size + match_len);
             out.append(ByteRef(out.data() + old_size - offset, match_len));
         } else {
             out.resize(old_size + match_len);
@@ -456,29 +522,28 @@ Result<usize> lz4_compress_block_into(ByteRef src, MutByteRef dst) noexcept {
     const bool unchecked = (cap >= lz4_compress_bound(len));
 
     if (len <= 65535u) {
-        // 32 KiB stack/L1d-friendly u16 hash table!
-        u16 table[kHashTableSize]{};
+        // 16 KiB stack/L1d-resident u16 hash table!
+        u16 table[kHashSizeU16]{};
         return unchecked
-            ? lz4_compress_core<u16, false>(ip, len, op, cap, table)
-            : lz4_compress_core<u16, true>(ip, len, op, cap, table);
+            ? lz4_compress_core<u16, kHashLogU16, false>(ip, len, op, cap, table)
+            : lz4_compress_core<u16, kHashLogU16, true>(ip, len, op, cap, table);
+    }
+
+    if (len <= 0xFFFFFFFFULL) {
+        // 32 KiB stack/L1d-resident u32 hash table (zero scratch/arena overhead!)
+        u32 table[kHashSizeU32]{};
+        return unchecked
+            ? lz4_compress_core<u32, kHashLogU32, false>(ip, len, op, cap, table)
+            : lz4_compress_core<u32, kHashLogU32, true>(ip, len, op, cap, table);
     }
 
     ArenaTemp scratch = get_scratch();
-    if (len <= 0xFFFFFFFFULL) {
-        u32* table = scratch.arena().try_alloc_array<u32>(kHashTableSize);
-        if (!table) [[unlikely]] return ErrorCode::OutOfRange;
-        mem_zero(table, kHashTableSize * sizeof(u32));
-        return unchecked
-            ? lz4_compress_core<u32, false>(ip, len, op, cap, table)
-            : lz4_compress_core<u32, true>(ip, len, op, cap, table);
-    }
-
-    usize* table = scratch.arena().try_alloc_array<usize>(kHashTableSize);
+    usize* table = scratch.arena().try_alloc_array<usize>(kHashSizeU32);
     if (!table) [[unlikely]] return ErrorCode::OutOfRange;
-    mem_zero(table, kHashTableSize * sizeof(usize));
+    mem_zero(table, kHashSizeU32 * sizeof(usize));
     return unchecked
-        ? lz4_compress_core<usize, false>(ip, len, op, cap, table)
-        : lz4_compress_core<usize, true>(ip, len, op, cap, table);
+        ? lz4_compress_core<usize, kHashLogU32, false>(ip, len, op, cap, table)
+        : lz4_compress_core<usize, kHashLogU32, true>(ip, len, op, cap, table);
 }
 
 Result<usize> lz4_decompress_block_into(ByteRef src, MutByteRef dst) noexcept {
@@ -491,11 +556,10 @@ Array<u8> lz4_compress_block(ByteRef src, Allocator* alloc) {
     if (src.empty()) return out;
 
     const usize bound = lz4_compress_bound(src.size());
-    ArenaTemp scratch = get_scratch(dst_alloc);
-    u8* tmp = scratch.arena().alloc_array<u8>(bound);
-    auto res = lz4_compress_block_into(src, MutByteRef(tmp, bound));
+    out.resize(bound);
+    auto res = lz4_compress_block_into(src, out);
     KEEL_ASSERT(res.is_ok());
-    out.append(ByteRef(tmp, res.value()));
+    out.resize(res.value());
     return out;
 }
 
@@ -514,16 +578,27 @@ Result<Array<u8>> lz4_decompress_block(ByteRef src, usize max_output_bytes, Allo
 // ---------------------------------------------------------------------------
 Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts, Allocator* alloc) {
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    Array<u8> out(dst_alloc);
-
     const usize max_blk = block_max_bytes(opts.block_size);
-    const usize num_blks = (src.size() / max_blk) + 1u;
-    out.reserve(19u + src.size() + num_blks * 8u);
 
-    // 1. Magic number
+    // Fast single-pass scratch encode for inputs up to 4 MiB:
+    // avoids heap mmap/munmap + Array::resize() zero-fill of worst-case 1+ MiB bound when frame compresses well!
+    if (src.size() <= 4ULL * 1024u * 1024u) {
+        const usize num_blks = (src.size() / max_blk) + 1u;
+        const usize bound = 23u + num_blks * (lz4_compress_bound(keel::min<usize>(src.size(), max_blk)) + 8u);
+        ArenaTemp scratch = get_scratch(dst_alloc);
+        u8* const tmp = scratch.arena().alloc_array<u8>(bound);
+        auto res = lz4_frame_compress_into(src, opts, MutByteRef(tmp, bound), dst_alloc);
+        KEEL_ASSERT(res.is_ok());
+        Array<u8> out(dst_alloc);
+        out.append(ByteRef(tmp, res.value()));
+        return out;
+    }
+
+    Array<u8> out(dst_alloc);
+    out.reserve(keel::min<usize>(src.size() / 2u + 64u, 4ULL * 1024u * 1024u));
+
     push_le32(out, kLz4FrameMagic);
 
-    // 2. Frame descriptor: FLG, BD, optional ContentSize (8B), HC (1B)
     u8 flg = 0x60u; // Version = 01 (bits 7..6), B.Indep = 1 (bit 5)
     if (opts.block_checksum) flg = as<u8>(flg | 0x10u);
     if (opts.write_content_size) flg = as<u8>(flg | 0x08u);
@@ -539,39 +614,36 @@ Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts, Allocator
     const u8 hc = as<u8>((xxhash32(out.as_ref().slice(desc_start), 0u) >> 8u) & 0xFFu);
     out.push_back(hc);
 
-    // 3. Data blocks (reuse a single scratch compression buffer across all blocks!)
-    if (!src.empty()) {
-        const usize first_blk_cap = keel::min<usize>(src.size(), max_blk);
-        const usize comp_bound = lz4_compress_bound(first_blk_cap);
-        ArenaTemp blk_scratch = get_scratch(dst_alloc);
-        u8* comp_buf = blk_scratch.arena().alloc_array<u8>(comp_bound);
+    ArenaTemp scratch = get_scratch(dst_alloc);
+    const usize scratch_cap = lz4_compress_bound(max_blk);
+    u8* const blk_scratch = scratch.arena().alloc_array<u8>(scratch_cap);
 
-        usize pos = 0u;
-        while (pos < src.size()) {
-            const usize chunk_len = keel::min<usize>(src.size() - pos, max_blk);
-            const ByteRef chunk = src.slice(pos, chunk_len);
-            auto comp_res = lz4_compress_block_into(chunk, MutByteRef(comp_buf, comp_bound));
-            KEEL_ASSERT(comp_res.is_ok());
-            const usize comp_len = comp_res.value();
+    usize pos = 0u;
+    while (pos < src.size()) {
+        const usize chunk_len = keel::min<usize>(src.size() - pos, max_blk);
+        const ByteRef chunk = src.slice(pos, chunk_len);
+        const usize comp_bound = lz4_compress_bound(chunk_len);
 
-            if (comp_len < chunk_len) {
-                push_le32(out, as<u32>(comp_len));
-                out.append(ByteRef(comp_buf, comp_len));
-                if (opts.block_checksum) {
-                    push_le32(out, xxhash32(ByteRef(comp_buf, comp_len), 0u));
-                }
-            } else {
-                push_le32(out, as<u32>(chunk_len) | 0x80000000u);
-                out.append(chunk);
-                if (opts.block_checksum) {
-                    push_le32(out, xxhash32(chunk, 0u));
-                }
+        auto comp_res = lz4_compress_block_into(chunk, MutByteRef(blk_scratch, comp_bound));
+        KEEL_ASSERT(comp_res.is_ok());
+        const usize comp_len = comp_res.value();
+
+        if (comp_len < chunk_len) {
+            push_le32(out, as<u32>(comp_len));
+            out.append(ByteRef(blk_scratch, comp_len));
+            if (opts.block_checksum) {
+                push_le32(out, xxhash32(ByteRef(blk_scratch, comp_len), 0u));
             }
-            pos += chunk_len;
+        } else {
+            push_le32(out, as<u32>(chunk_len) | 0x80000000u);
+            out.append(chunk);
+            if (opts.block_checksum) {
+                push_le32(out, xxhash32(chunk, 0u));
+            }
         }
+        pos += chunk_len;
     }
 
-    // 4. EndMark (4 zero bytes) + optional Content Checksum (XXH32)
     push_le32(out, 0u);
     if (opts.content_checksum) {
         push_le32(out, xxhash32(src, 0u));
@@ -581,15 +653,109 @@ Array<u8> lz4_frame_compress(ByteRef src, const Lz4FrameOptions& opts, Allocator
 
 Result<usize> lz4_frame_compress_into(ByteRef src, const Lz4FrameOptions& opts,
                                       MutByteRef dst, Allocator* scratch_alloc) {
-    ArenaTemp scratch = get_scratch(scratch_alloc);
-    Array<u8> comp = lz4_frame_compress(src, opts, scratch.allocator());
-    if (comp.size() > dst.size()) [[unlikely]] {
+    u8* const out = dst.data();
+    const usize cap = dst.size();
+    const usize hdr_len = 4u + 2u + (opts.write_content_size ? 8u : 0u) + 1u;
+    const usize trl_len = 4u + (opts.content_checksum ? 4u : 0u);
+    if (cap < hdr_len + trl_len) [[unlikely]] {
         return ErrorCode::OutOfRange;
     }
-    if (!comp.empty()) {
-        mem_copy(dst.data(), comp.data(), comp.size());
+
+    usize wp = 0u;
+    write_le32(out + wp, kLz4FrameMagic);
+    wp += 4u;
+
+    u8 flg = 0x60u;
+    if (opts.block_checksum) flg = as<u8>(flg | 0x10u);
+    if (opts.write_content_size) flg = as<u8>(flg | 0x08u);
+    if (opts.content_checksum) flg = as<u8>(flg | 0x04u);
+
+    const u8 bd = as<u8>((as<u8>(opts.block_size) & 0x07u) << 4u);
+    const usize desc_start = wp;
+    out[wp++] = flg;
+    out[wp++] = bd;
+    if (opts.write_content_size) {
+        write_le64(out + wp, as<u64>(src.size()));
+        wp += 8u;
     }
-    return comp.size();
+    out[wp] = as<u8>((xxhash32(ByteRef(out + desc_start, wp - desc_start), 0u) >> 8u) & 0xFFu);
+    ++wp;
+
+    const usize max_blk = block_max_bytes(opts.block_size);
+    const usize bcrc_len = opts.block_checksum ? 4u : 0u;
+    usize pos = 0u;
+
+    while (pos < src.size()) {
+        const usize chunk_len = keel::min<usize>(src.size() - pos, max_blk);
+        const ByteRef chunk = src.slice(pos, chunk_len);
+        const usize comp_bound = lz4_compress_bound(chunk_len);
+        const usize rem = cap - wp;
+
+        if (rem >= 4u + comp_bound + bcrc_len + trl_len) [[likely]] {
+            // Zero-copy, zero-allocation direct block compression inside `dst`!
+            u8* const blk_dst = out + wp + 4u;
+            auto comp_res = lz4_compress_block_into(chunk, MutByteRef(blk_dst, comp_bound));
+            KEEL_ASSERT(comp_res.is_ok());
+            const usize comp_len = comp_res.value();
+
+            if (comp_len < chunk_len) {
+                write_le32(out + wp, as<u32>(comp_len));
+                wp += 4u + comp_len;
+                if (opts.block_checksum) {
+                    write_le32(out + wp, xxhash32(ByteRef(blk_dst, comp_len), 0u));
+                    wp += 4u;
+                }
+            } else {
+                write_le32(out + wp, as<u32>(chunk_len) | 0x80000000u);
+                mem_copy(blk_dst, chunk.data(), chunk_len);
+                wp += 4u + chunk_len;
+                if (opts.block_checksum) {
+                    write_le32(out + wp, xxhash32(chunk, 0u));
+                    wp += 4u;
+                }
+            }
+        } else {
+            // Tight destination buffer (< compress_bound): compress into TLS scratch and copy if it fits
+            ArenaTemp scratch = get_scratch(scratch_alloc);
+            u8* const tmp = scratch.arena().alloc_array<u8>(comp_bound);
+            auto comp_res = lz4_compress_block_into(chunk, MutByteRef(tmp, comp_bound));
+            KEEL_ASSERT(comp_res.is_ok());
+            const usize comp_len = comp_res.value();
+            const usize payload_len = (comp_len < chunk_len) ? comp_len : chunk_len;
+            if (rem < 4u + payload_len + bcrc_len + trl_len) [[unlikely]] {
+                return ErrorCode::OutOfRange;
+            }
+            if (comp_len < chunk_len) {
+                write_le32(out + wp, as<u32>(comp_len));
+                mem_copy(out + wp + 4u, tmp, comp_len);
+                wp += 4u + comp_len;
+                if (opts.block_checksum) {
+                    write_le32(out + wp, xxhash32(ByteRef(tmp, comp_len), 0u));
+                    wp += 4u;
+                }
+            } else {
+                write_le32(out + wp, as<u32>(chunk_len) | 0x80000000u);
+                mem_copy(out + wp + 4u, chunk.data(), chunk_len);
+                wp += 4u + chunk_len;
+                if (opts.block_checksum) {
+                    write_le32(out + wp, xxhash32(chunk, 0u));
+                    wp += 4u;
+                }
+            }
+        }
+        pos += chunk_len;
+    }
+
+    if (cap - wp < trl_len) [[unlikely]] {
+        return ErrorCode::OutOfRange;
+    }
+    write_le32(out + wp, 0u);
+    wp += 4u;
+    if (opts.content_checksum) {
+        write_le32(out + wp, xxhash32(src, 0u));
+        wp += 4u;
+    }
+    return wp;
 }
 
 Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, Allocator* alloc) {
@@ -602,13 +768,10 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
     usize pos = 0u;
 
     while (pos < src.size()) {
-        if (src.size() - pos < 4u) [[unlikely]] {
-            return ErrorCode::EndOfFile;
-        }
+        if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
         const u32 magic = read_le32(src.data() + pos);
         pos += 4u;
 
-        // Skippable frame (0x184D2A50 .. 0x184D2A5F)
         if ((magic & kLz4SkipMagicMask) == kLz4SkipMagicBase) {
             if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
             const usize skip_len = as<usize>(read_le32(src.data() + pos));
@@ -618,27 +781,17 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
             continue;
         }
 
-        if (magic != kLz4FrameMagic) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
+        if (magic != kLz4FrameMagic) [[unlikely]] return ErrorCode::InvalidData;
+        if (src.size() - pos < 3u) [[unlikely]] return ErrorCode::EndOfFile;
 
-        if (src.size() - pos < 3u) [[unlikely]] {
-            return ErrorCode::EndOfFile;
-        }
         const usize desc_start = pos;
         const u8 flg = src[pos++];
         const u8 bd = src[pos++];
 
-        if ((flg & 0xC0u) != 0x40u || (flg & 0x02u) != 0u) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
-        if ((bd & 0x8Fu) != 0u) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
+        if ((flg & 0xC0u) != 0x40u || (flg & 0x02u) != 0u) [[unlikely]] return ErrorCode::InvalidData;
+        if ((bd & 0x8Fu) != 0u) [[unlikely]] return ErrorCode::InvalidData;
         const u8 block_id = as<u8>((bd >> 4u) & 0x07u);
-        if (block_id < 4u || block_id > 7u) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
+        if (block_id < 4u || block_id > 7u) [[unlikely]] return ErrorCode::InvalidData;
         const usize max_blk = block_max_bytes(static_cast<Lz4BlockSize>(block_id));
 
         const bool block_indep = (flg & 0x20u) != 0u;
@@ -666,20 +819,75 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
         const u8 expected_hc = src[pos];
         const u8 actual_hc = as<u8>((xxhash32(src.slice(desc_start, pos - desc_start), 0u) >> 8u) & 0xFFu);
         ++pos;
-        if (expected_hc != actual_hc) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
+        if (expected_hc != actual_hc) [[unlikely]] return ErrorCode::InvalidData;
 
         const usize frame_out_start = out.size();
+
+        // Fast single-resize path when `expected_content_size` is known and bounded (<= 16 MiB):
+        // avoids repeated per-block 4 MiB resizes!
         if (has_content_size && expected_content_size <= 16ULL * 1024u * 1024u) {
-            out.reserve(frame_out_start + as<usize>(expected_content_size));
+            const usize exact_total = as<usize>(expected_content_size);
+            out.resize(frame_out_start + exact_total);
+            u8* const base = out.data();
+            usize wp = frame_out_start;
+            const usize frame_end_wp = frame_out_start + exact_total;
+
+            while (true) {
+                if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
+                const u32 blk_hdr = read_le32(src.data() + pos);
+                pos += 4u;
+                if (blk_hdr == 0u) break;
+
+                const bool is_uncompressed = (blk_hdr & 0x80000000u) != 0u;
+                const usize blk_size = as<usize>(blk_hdr & 0x7FFFFFFFu);
+                if (blk_size > max_blk) [[unlikely]] return ErrorCode::InvalidData;
+                if (src.size() - pos < blk_size) [[unlikely]] return ErrorCode::EndOfFile;
+
+                const ByteRef blk_data = src.slice(pos, blk_size);
+                pos += blk_size;
+
+                if (block_checksum) {
+                    if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
+                    const u32 exp_bcrc = read_le32(src.data() + pos);
+                    pos += 4u;
+                    if (xxhash32(blk_data, 0u) != exp_bcrc) [[unlikely]] return ErrorCode::InvalidData;
+                }
+
+                if (is_uncompressed) {
+                    if (blk_size > frame_end_wp - wp) [[unlikely]] return ErrorCode::InvalidData;
+                    if (blk_size > 0u) mem_copy(base + wp, blk_data.data(), blk_size);
+                    wp += blk_size;
+                } else {
+                    const usize blk_cap = keel::min<usize>(frame_end_wp - wp, max_blk);
+                    u8* const dict_ptr = base + (block_indep ? wp : frame_out_start);
+                    auto dec_res = lz4_decompress_raw_ptr(blk_data.data(), blk_data.size(),
+                                                          dict_ptr, base + wp, blk_cap);
+                    if (dec_res.is_err()) {
+                        return (dec_res.error().code == ErrorCode::OutOfRange)
+                            ? Error{ErrorCode::InvalidData, 0}
+                            : dec_res.error();
+                    }
+                    wp += dec_res.value();
+                }
+            }
+
+            if (wp != frame_end_wp) [[unlikely]] return ErrorCode::InvalidData;
+            if (content_checksum) {
+                if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
+                const u32 exp_ccrc = read_le32(src.data() + pos);
+                pos += 4u;
+                if (xxhash32(ByteRef(base + frame_out_start, exact_total), 0u) != exp_ccrc) [[unlikely]] {
+                    return ErrorCode::InvalidData;
+                }
+            }
+            continue;
         }
 
         while (true) {
             if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
             const u32 blk_hdr = read_le32(src.data() + pos);
             pos += 4u;
-            if (blk_hdr == 0u) break; // EndMark
+            if (blk_hdr == 0u) break;
 
             const bool is_uncompressed = (blk_hdr & 0x80000000u) != 0u;
             const usize blk_size = as<usize>(blk_hdr & 0x7FFFFFFFu);
@@ -693,9 +901,7 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
                 if (src.size() - pos < 4u) [[unlikely]] return ErrorCode::EndOfFile;
                 const u32 exp_bcrc = read_le32(src.data() + pos);
                 pos += 4u;
-                if (xxhash32(blk_data, 0u) != exp_bcrc) [[unlikely]] {
-                    return ErrorCode::InvalidData;
-                }
+                if (xxhash32(blk_data, 0u) != exp_bcrc) [[unlikely]] return ErrorCode::InvalidData;
             }
 
             if (is_uncompressed) {
@@ -733,6 +939,7 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
 }
 
 Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
+    (void)scratch_alloc;
     if (src.size() < 4u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
@@ -818,16 +1025,10 @@ Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* 
                 wp += blk_size;
             } else {
                 const usize rem_cap = keel::min<usize>(cap - wp, max_blk);
-                u8* dict_ptr = out_base + (block_indep ? wp : frame_wp_start);
+                u8* const dict_ptr = out_base + (block_indep ? wp : frame_wp_start);
                 auto dec_res = lz4_decompress_raw_ptr(blk_data.data(), blk_data.size(),
                                                       dict_ptr, out_base + wp, rem_cap);
-                if (dec_res.is_err()) {
-                    // Distinguish small caller `dst` from malformed oversized block
-                    if (dec_res.error().code == ErrorCode::OutOfRange && (cap - wp) < max_blk) {
-                        (void)scratch_alloc;
-                    }
-                    return dec_res.error();
-                }
+                if (dec_res.is_err()) return dec_res.error();
                 wp += dec_res.value();
             }
         }

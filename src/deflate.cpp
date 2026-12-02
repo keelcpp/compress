@@ -135,7 +135,7 @@ public:
 
     void import_raw(const u8* ip, u64 bit_buf, i32 bit_count) noexcept {
         m_pos = as<usize>(ip - m_data);
-        m_bit_buf = bit_buf;
+        m_bit_buf = (bit_count >= 64) ? bit_buf : (bit_buf & ((u64{1u} << as<u32>(bit_count)) - 1u));
         m_bit_count = bit_count;
     }
 
@@ -258,7 +258,17 @@ public:
     [[nodiscard]] static constexpr u32 make_leaf_entry(i32 sym, i32 total_len) noexcept {
         if constexpr (!IsDist) {
             if (sym < 256) {
-                return kHuffTagFast | (as<u32>(sym) << 9u) | as<u32>(total_len);
+                // Fast literal layout (bit 31 = 1):
+                //   bits  0..4  : total_bits (len1, or len1+len2 for merged double-literal)
+                //   bits  5..6  : num_lits (1 or 2)
+                //   bits  8..15 : lit1
+                //   bits 16..23 : lit2 (when num_lits == 2)
+                //   bits 24..27 : single-symbol len1 (1..15, used by exact tail decoder)
+                return kHuffTagFast |
+                       ((as<u32>(total_len) & 0x0Fu) << 24u) |
+                       (as<u32>(sym) << 8u) |
+                       (1u << 5u) |
+                       as<u32>(total_len);
             }
             if (sym == 256) {
                 return kHuffTagEob | as<u32>(total_len);
@@ -279,6 +289,33 @@ public:
                        as<u32>(total_len);
             }
             return kHuffTagInvalidSym | as<u32>(total_len);
+        }
+    }
+
+    static constexpr void populate_double_literals(u32 (&primary)[kPrimarySize]) noexcept {
+        if constexpr (!IsDist) {
+            for (usize idx = 0u; idx < kPrimarySize; ++idx) {
+                const u32 e1 = primary[idx];
+                if (as<i32>(e1) < 0) {
+                    const u32 len1 = (e1 >> 24u) & 0x0Fu;
+                    if (len1 > 0u && len1 < as<u32>(kPrimaryBits)) {
+                        const u32 e2 = primary[idx >> len1];
+                        if (as<i32>(e2) < 0) {
+                            const u32 len2 = (e2 >> 24u) & 0x0Fu;
+                            if (len2 > 0u && len1 + len2 <= as<u32>(kPrimaryBits)) {
+                                const u32 lit1 = (e1 >> 8u) & 0xFFu;
+                                const u32 lit2 = (e2 >> 8u) & 0xFFu;
+                                primary[idx] = kHuffTagFast |
+                                               (len1 << 24u) |
+                                               (lit2 << 16u) |
+                                               (lit1 << 8u) |
+                                               (2u << 5u) |
+                                               (len1 + len2);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -313,6 +350,7 @@ public:
                         tbl.primary[idx] = entry;
                     }
                 }
+                populate_double_literals(tbl.primary);
                 return tbl;
             }();
             mem_copy(m_primary, kFixedLit.primary, sizeof(m_primary));
@@ -419,10 +457,11 @@ public:
                 }
             }
         }
+        populate_double_literals(m_primary);
         return ErrorCode::Ok;
     }
 
-    // Boundary-safe exact leaf lookup for the tail loop (distinguishes truncated EOF vs InvalidData).
+    // Boundary-safe exact single-symbol leaf lookup for the tail loop.
     [[nodiscard]] ErrorCode decode_leaf_safe(BitReader& br, u32& leaf_out) const noexcept {
         if (m_empty) [[unlikely]] return ErrorCode::InvalidData;
         const u64 bits = br.peek_bits();
@@ -460,9 +499,15 @@ public:
             return ErrorCode::InvalidData;
         }
 
-        const i32 total_len = as<i32>(entry & 0x1Fu);
+        i32 total_len = as<i32>(entry & 0x1Fu);
+        if constexpr (!IsDist) {
+            if (as<i32>(entry) < 0) {
+                const i32 single_len = as<i32>((entry >> 24u) & 0x0Fu);
+                if (single_len > 0) total_len = single_len;
+            }
+        }
         if (total_len > avail) [[unlikely]] return ErrorCode::EndOfFile;
-        if ((entry & kHuffTagInvalidSym) != 0u) [[unlikely]] return ErrorCode::InvalidData;
+        if ((entry & 0xF8000000u) == kHuffTagInvalidSym) [[unlikely]] return ErrorCode::InvalidData;
         br.consume_bits(total_len);
         leaf_out = entry;
         return ErrorCode::Ok;
@@ -478,7 +523,7 @@ private:
     bool m_empty = true;
 };
 
-using FastLitHuff = FastInflateHuff<10, false>;
+using FastLitHuff = FastInflateHuff<11, false>;
 using FastDistHuff = FastInflateHuff<9, true>;
 
 // Unified fast raw-pointer / dynamically-growing Inflate engine.
@@ -516,8 +561,8 @@ using FastDistHuff = FastInflateHuff<9, true>;
             }
             new_cap *= 2u;
         }
-        // Leave 280B slack where allowed so fast wildcard inner loop runs to the end of the block
-        const usize slack_cap = (new_cap <= Limits<usize>::kMax - 280u) ? (new_cap + 280u) : new_cap;
+        // Leave 296B slack where allowed so fast wildcard inner loop runs to the end of the block
+        const usize slack_cap = (new_cap <= Limits<usize>::kMax - 296u) ? (new_cap + 296u) : new_cap;
         if (max_output_bytes > 0u && new_cap > max_output_bytes) {
             new_cap = max_output_bytes;
         } else if (max_output_bytes == 0u || slack_cap <= max_output_bytes) {
@@ -634,12 +679,12 @@ using FastDistHuff = FastInflateHuff<9, true>;
             const u8* const ip_end = br.end_ptr();
 
             while (true) {
-                // Fast register-resident inner loop when >= 16 input bytes and >= 276 output bytes remain!
+                // Fast register-resident inner loop when >= 24 input bytes and >= 292 output bytes remain!
                 const usize out_limit = (max_output_bytes > 0u)
                     ? keel::min<usize>(dst_cap, max_output_bytes)
                     : dst_cap;
 
-                if (br.remaining_bytes() >= 16u && out_limit - wp >= 276u) [[likely]] {
+                if (br.remaining_bytes() >= 24u && out_limit - wp >= 292u) [[likely]] {
                     const u8* ip = nullptr;
                     u64 bit_buf = 0u;
                     i32 bit_count = 0;
@@ -647,53 +692,50 @@ using FastDistHuff = FastInflateHuff<9, true>;
 
                     u8* const out_base = dst_buf;
                     u8* op = out_base + wp;
-                    u8* const op_fast_limit = out_base + out_limit - 276u;
-                    const u8* const ip_fast_limit = ip_end - 16u;
+                    u8* const op_fast_limit = out_base + out_limit - 292u;
+                    const u8* const ip_fast_limit = ip_end - 24u;
                     bool hit_eob = false;
 
                     while (ip <= ip_fast_limit && op <= op_fast_limit) {
-                        if (bit_count <= 56) {
+                        // Unconditional branchless Variant-4 64-bit refill (`bit_count` is always 0..63 -> becomes 56..63)
+                        bit_buf |= read_le64(ip) << as<u32>(bit_count);
+                        ip += as<usize>((63 - bit_count) >> 3);
+                        bit_count |= 56;
+
+                        u32 entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
+                        if (as<i32>(entry) < 0) [[likely]] {
+                            // Fast primary literal(s) #1 (writes 1 or 2 literals in a single branchless store!)
+                            write_le16(op, as<u16>(entry >> 8u));
+                            op += (entry >> 5u) & 3u;
+                            const u32 c1 = entry & 0x1Fu;
+                            bit_buf >>= c1;
+                            bit_count -= as<i32>(c1);
+
+                            entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
+                            if (as<i32>(entry) < 0) [[likely]] {
+                                // Fast primary literal(s) #2 (up to 4 literals emitted per loop turn!)
+                                write_le16(op, as<u16>(entry >> 8u));
+                                op += (entry >> 5u) & 3u;
+                                const u32 c2 = entry & 0x1Fu;
+                                bit_buf >>= c2;
+                                bit_count -= as<i32>(c2);
+                                continue;
+                            }
+
+                            // Next token is a match / subtable / EOB — refill back to 56..63 bits and fall right through!
                             bit_buf |= read_le64(ip) << as<u32>(bit_count);
                             ip += as<usize>((63 - bit_count) >> 3);
                             bit_count |= 56;
                         }
 
-                        u32 entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
-                        if (as<i32>(entry) < 0) [[likely]] {
-                            // Fast primary literal #1
-                            *op++ = as<u8>(entry >> 9u);
-                            const u32 c1 = entry & 0x1Fu;
-                            bit_buf >>= c1;
-                            bit_count -= as<i32>(c1);
-
-                            // Opportunistic primary literal #2 (46+ bits still in bit_buf)
-                            entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
-                            if (as<i32>(entry) < 0) [[likely]] {
-                                *op++ = as<u8>(entry >> 9u);
-                                const u32 c2 = entry & 0x1Fu;
-                                bit_buf >>= c2;
-                                bit_count -= as<i32>(c2);
-
-                                // Opportunistic primary literal #3 (36+ bits still in bit_buf)
-                                entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
-                                if (as<i32>(entry) < 0) [[likely]] {
-                                    *op++ = as<u8>(entry >> 9u);
-                                    const u32 c3 = entry & 0x1Fu;
-                                    bit_buf >>= c3;
-                                    bit_count -= as<i32>(c3);
-                                }
-                            }
-                            continue;
-                        }
-
-                        // Resolve rare (>10-bit) subtable entry
+                        // Resolve rare (>11-bit) subtable entry
                         if ((entry & kHuffTagSub) != 0u) [[unlikely]] {
                             const u32 sb = entry & 0x1Fu;
                             const usize soff = as<usize>((entry >> 9u) & 0x7FFFu);
                             entry = lit_sub[soff + as<usize>((bit_buf >> FastLitHuff::kPrimaryBits) &
                                                              ((u64{1u} << sb) - 1u))];
                             if (as<i32>(entry) < 0) {
-                                *op++ = as<u8>(entry >> 9u);
+                                *op++ = as<u8>((entry >> 8u) & 0xFFu);
                                 const u32 cl = entry & 0x1Fu;
                                 bit_buf >>= cl;
                                 bit_count -= as<i32>(cl);
@@ -702,7 +744,6 @@ using FastDistHuff = FastInflateHuff<9, true>;
                         }
 
                         if ((entry & kHuffTagLen) != 0u) [[likely]] {
-                            // Length + extra_bits (<= 20 bits; bit_count >= 56 here!)
                             const u32 lclen = entry & 0x1Fu;
                             const u32 lebits = (entry >> 5u) & 0x0Fu;
                             const usize length = as<usize>((entry >> 9u) & 0x7FFFu) +
@@ -711,7 +752,6 @@ using FastDistHuff = FastInflateHuff<9, true>;
                             bit_buf >>= total_lbits;
                             bit_count -= as<i32>(total_lbits);
 
-                            // Distance + extra_bits (<= 28 bits; bit_count >= 36 >= 28 here!)
                             if (dist_empty) [[unlikely]] return ErrorCode::InvalidData;
                             u32 dentry = dist_primary[as<usize>(bit_buf & FastDistHuff::kPrimaryMask)];
                             if ((dentry & kHuffTagSub) != 0u) [[unlikely]] {
@@ -736,8 +776,22 @@ using FastDistHuff = FastInflateHuff<9, true>;
                                 return ErrorCode::InvalidData;
                             }
 
-                            // Safe 16-byte wildcard match copy (op_end - op >= 276 >= 258 + 16)
-                            detail::copy_lz_match_wild16(op, dist, length);
+                            if (dist >= 16u) [[likely]] {
+                                const u8* const msrc = op - dist;
+                                mem_copy(op, msrc, 16u);
+                                if (length > 16u) {
+                                    if (dist >= 32u && length <= 32u) [[likely]] {
+                                        mem_copy(op + 16u, msrc + 16u, 16u);
+                                    } else if (dist >= 64u && length <= 64u) [[likely]] {
+                                        mem_copy(op + 16u, msrc + 16u, 16u);
+                                        mem_copy(op + 32u, msrc + 32u, 32u);
+                                    } else {
+                                        detail::copy_lz_match_exact(op, dist, length);
+                                    }
+                                }
+                            } else {
+                                detail::copy_lz_match_wild16(op, dist, length);
+                            }
                             op += length;
                             continue;
                         }
@@ -758,9 +812,9 @@ using FastDistHuff = FastInflateHuff<9, true>;
                     if (hit_eob) break;
 
                     // If we stopped only because growable output buffer ran low, expand and re-enter fast loop!
-                    if (grow_arr != nullptr && br.remaining_bytes() >= 16u && out_limit - wp < 276u) {
-                        if (max_output_bytes == 0u || wp + 276u <= max_output_bytes) {
-                            const ErrorCode grow_ec = ensure_out_room(276u);
+                    if (grow_arr != nullptr && br.remaining_bytes() >= 24u && out_limit - wp < 292u) {
+                        if (max_output_bytes == 0u || wp + 292u <= max_output_bytes) {
+                            const ErrorCode grow_ec = ensure_out_room(292u);
                             if (grow_ec == ErrorCode::Ok) continue;
                         }
                     }
@@ -774,7 +828,7 @@ using FastDistHuff = FastInflateHuff<9, true>;
                 if (as<i32>(leaf) < 0) [[likely]] {
                     const ErrorCode rc = ensure_out_room(1u);
                     if (rc != ErrorCode::Ok) [[unlikely]] return rc;
-                    dst_buf[wp++] = as<u8>(leaf >> 9u);
+                    dst_buf[wp++] = as<u8>((leaf >> 8u) & 0xFFu);
                 } else if ((leaf & kHuffTagEob) != 0u) {
                     break;
                 } else if ((leaf & kHuffTagLen) != 0u) {
@@ -827,12 +881,12 @@ using FastDistHuff = FastInflateHuff<9, true>;
         constexpr usize kMaxInitial = 16ULL * 1024u * 1024u;
         usize init_cap = 0u;
         if (opts.expected_size_hint > 0u) {
-            const usize with_slack = (opts.expected_size_hint <= Limits<usize>::kMax - 280u)
-                ? (opts.expected_size_hint + 280u)
+            const usize with_slack = (opts.expected_size_hint <= Limits<usize>::kMax - 296u)
+                ? (opts.expected_size_hint + 296u)
                 : opts.expected_size_hint;
-            init_cap = keel::min(with_slack, kMaxInitial + 280u);
+            init_cap = keel::min(with_slack, kMaxInitial + 296u);
         } else {
-            init_cap = keel::clamp<usize>(src.size() * 4u, 288u, 65536u);
+            init_cap = keel::clamp<usize>(src.size() * 4u, 304u, 65536u);
         }
         if (opts.max_output_bytes > 0u && init_cap > opts.max_output_bytes) {
             init_cap = opts.max_output_bytes;
@@ -1537,12 +1591,12 @@ void deflate_block_chained(BitWriter& bw, DeflateHashState& hs,
     constexpr usize kMaxMatch = 258u;
     const usize total_end = block_start + block_len;
 
-    const i32 max_chain = (level <= 3) ? 6 : ((level <= 4) ? 12 : ((level <= 6) ? 32 : ((level <= 8) ? 96 : 256)));
-    const usize nice_len = (level <= 3) ? 24u : ((level <= 6) ? 64u : ((level <= 8) ? 128u : 258u));
+    const i32 max_chain = (level <= 3) ? 6 : ((level <= 4) ? 12 : ((level <= 6) ? 24 : ((level <= 8) ? 96 : 256)));
+    const usize nice_len = (level <= 3) ? 24u : ((level <= 6) ? 48u : ((level <= 8) ? 128u : 258u));
     const bool use_lazy = (level >= 4);
     const usize max_lazy = (level <= 6) ? 16u : ((level <= 8) ? 64u : 258u);
-    const usize max_insert_len = (level <= 5) ? 16u : ((level <= 6) ? 32u : 258u);
-    const bool use_hash4 = (level <= 5);
+    const usize max_insert_len = (level <= 5) ? 16u : ((level <= 6) ? 24u : 258u);
+    const bool use_hash4 = (level <= 7);
 
     u16* const head = hs.head;
     u16* const prev = hs.prev;
@@ -1707,7 +1761,7 @@ void deflate_block(BitWriter& bw, const u8* data, usize block_start, usize block
         }
         deflate_block_fast_l1(bw, hs, data, block_start, block_len, is_final);
     } else {
-        const bool use_hash4 = (level <= 5);
+        const bool use_hash4 = (level <= 7);
         const usize min_m = use_hash4 ? 4u : 3u;
         for (usize p = hist_begin; p < block_start; ++p) {
             if (p + min_m <= total_end) {
@@ -1735,7 +1789,7 @@ void deflate_into(Array<u8>& out, ArrayRef<u8> src, i32 level) {
         return;
     }
 
-    constexpr usize kBlockBytes = 65536u;
+    constexpr usize kBlockBytes = 131072u;
     const usize max_blk = keel::min<usize>(src.size(), kBlockBytes);
     ArenaTemp scratch = get_scratch(out.allocator());
     DeflateHashState hs{};

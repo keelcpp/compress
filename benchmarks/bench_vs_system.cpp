@@ -437,11 +437,20 @@ int main() {
         print_row(dec_a_label.as_ref(), k_dec_alloc, "liblz4", ref_dec);
     }
 
-    // LZ4 Frame (JSON 1 MiB)
+    // LZ4 Frame (JSON 1 MiB — apples-to-apples without content checksum matching LZ4F default, plus with XXH32)
     {
-        const Array<u8> k_frame = lz4_frame_compress(json_data);
+        Lz4FrameOptions fopts_no_crc{};
+        fopts_no_crc.content_checksum = false;
+        const Array<u8> k_frame_nocrc = lz4_frame_compress(json_data, fopts_no_crc);
+        Array<u8> k_fbuf(kSize + 1024u);
+
+        Array<u8> k_fenc_buf(lz4_compress_bound(kSize) + 64u);
+        const f64 k_fenc_into = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
+            auto r = lz4_frame_compress_into(json_data, fopts_no_crc, k_fenc_buf);
+            g_sink = r.value();
+        });
         const f64 k_fenc = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
-            Array<u8> f = lz4_frame_compress(json_data);
+            Array<u8> f = lz4_frame_compress(json_data, fopts_no_crc);
             g_sink = f.size();
         });
         f64 ref_fenc = 0.0;
@@ -454,13 +463,21 @@ int main() {
                 g_sink = n;
             });
         }
+        print_row("LZ4 frame enc_into (json)", k_fenc_into, "liblz4", ref_fenc);
         print_row("LZ4 frame enc (json)", k_fenc, "liblz4", ref_fenc);
 
-        const f64 k_fdec = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
-            auto d = lz4_frame_decompress(k_frame);
+        const f64 k_fdec_into = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
+            auto d = lz4_frame_decompress_into(k_frame_nocrc, MutByteRef(k_fbuf).slice(0u, kSize));
+            g_sink = d.value();
+        });
+        print_row("LZ4 frame dec_into (json)", k_fdec_into, "", 0.0);
+
+        const Array<u8> k_frame_crc = lz4_frame_compress(json_data);
+        const f64 k_fdec_crc = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
+            auto d = lz4_frame_decompress(k_frame_crc);
             g_sink = d.value().size();
         });
-        print_row("LZ4 frame dec (json)", k_fdec, "", 0.0);
+        print_row("LZ4 frame dec+xxh32 (json)", k_fdec_crc, "", 0.0);
     }
 
     // -----------------------------------------------------------------------

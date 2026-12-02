@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_compress VERSION 1.1.0 LANGUAGES CXX)
+project(keel_compress VERSION 1.1.1 LANGUAGES CXX)
 
 option(KEEL_COMPRESS_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_compress" ON)
 option(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI "Compile keel_compress without C++ exceptions and RTTI" OFF)
