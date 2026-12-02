@@ -29,19 +29,36 @@ struct ZipEntry {
     explicit ZipEntry(Allocator* alloc) noexcept : name(alloc) {}
 
     [[nodiscard]] bool is_directory() const noexcept {
-        return !name.empty() && name[name.size() - 1u] == '/';
+        if (name.empty()) return false;
+        const char last = name[name.size() - 1u];
+        return last == '/' || last == '\\';
     }
     [[nodiscard]] bool is_utf8() const noexcept {
         return (flags & 0x0800u) != 0u;
     }
 };
 
+struct ZipExtractOptions {
+    // Maximum uncompressed bytes allowed for any single file entry (0 = unlimited).
+    usize max_entry_bytes = kDefaultMaxDecompressBytes;
+    // Maximum cumulative uncompressed bytes allowed across the entire archive (0 = unlimited).
+    u64 max_total_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    // Maximum number of entries allowed in the archive (0 = unlimited).
+    usize max_entries = 100'000u;
+    // Allow overwriting existing regular files in the destination directory.
+    bool overwrite = true;
+    // Write each extracted file via sibling temp file + fsync + atomic rename.
+    bool atomic_writes = false;
+    // Decompress, CRC-verify, and write independent files in parallel across physical CPU cores.
+    bool parallel = true;
+};
+
 // Returns true if `path` is a safe relative ZIP entry path (no leading '/', '\\',
-// Windows drive letter, NUL byte, or '..' path component — prevents Zip Slip).
+// Windows drive letter, NUL byte, empty segment, '.', or '..' component — prevents Zip Slip).
 [[nodiscard]] bool is_safe_zip_path(StringRef path) noexcept;
 
 // ---------------------------------------------------------------------------
-// In-memory ZIP archive reader (PKWARE APPNOTE, Store & Deflate)
+// ZIP archive reader (PKWARE APPNOTE, Store & Deflate, ZIP64)
 // ---------------------------------------------------------------------------
 class ZipReader {
 public:
@@ -53,7 +70,7 @@ public:
     ZipReader& operator=(ZipReader&&) noexcept = default;
 
     // Parses the Central Directory of an in-memory `archive` or streaming `ByteReader` (`FileReader` / `MemoryReader`).
-    // The backing buffer or `reader` must stay alive while calling `extract()`.
+    // The backing buffer or `reader` must stay alive while calling extraction methods.
     [[nodiscard]] static Result<ZipReader> open(ByteRef archive, Allocator* alloc = nullptr);
     [[nodiscard]] static Result<ZipReader> open(const ByteReader& reader, Allocator* alloc = nullptr);
 
@@ -69,6 +86,18 @@ public:
     [[nodiscard]] Result<Array<u8>> extract(StringRef name, const InflateOptions& opts = {},
                                             Allocator* alloc = nullptr) const;
 
+    // Extracts file entry `index` directly into caller-provided `dst` with zero output heap allocations.
+    [[nodiscard]] Result<usize> extract_into(usize index, MutByteRef dst,
+                                             Allocator* scratch_alloc = nullptr) const;
+
+    // Extracts a single file entry to `dest_path` on disk (creating parent directories if needed).
+    [[nodiscard]] Error extract_to_file(usize index, StringRef dest_path,
+                                        const ZipExtractOptions& opts = {}) const;
+
+    // Safely extracts all archive entries into `dest_dir` (enforcing Zip-Slip, symlink-escape,
+    // entry-count, single-entry, and cumulative zip-bomb limits).
+    [[nodiscard]] Error extract_all_to_dir(StringRef dest_dir, const ZipExtractOptions& opts = {}) const;
+
 private:
     ByteRef m_archive{};
     const ByteReader* m_reader = nullptr;
@@ -76,6 +105,14 @@ private:
     String m_comment;
     Allocator* m_alloc = nullptr;
 };
+
+// Extracts all entries from a `.zip` file on disk, an in-memory `ByteRef`, or a `ByteReader` into `dest_dir`.
+[[nodiscard]] Error zip_extract_all_to_dir(StringRef zip_path, StringRef dest_dir,
+                                           const ZipExtractOptions& opts = {});
+[[nodiscard]] Error zip_extract_all_to_dir(ByteRef archive, StringRef dest_dir,
+                                           const ZipExtractOptions& opts = {});
+[[nodiscard]] Error zip_extract_all_to_dir(const ByteReader& reader, StringRef dest_dir,
+                                           const ZipExtractOptions& opts = {});
 
 // ---------------------------------------------------------------------------
 // In-memory ZIP archive writer (PKWARE APPNOTE, Store & Deflate)

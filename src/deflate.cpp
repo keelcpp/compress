@@ -1,6 +1,8 @@
 #include "keel/compress/deflate.h"
 
+#include "compress_simd.h"
 #include "keel/arena.h"
+#include "keel/bits.h"
 #include "keel/compress/checksum.h"
 #include "keel/memory.h"
 
@@ -43,13 +45,19 @@ constexpr u16 bit_reverse(u16 val, i32 len) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Fast 64-bit BitReader for Inflate
+// Fast 64-bit BitReader for Inflate (Variant-4 branchless 64-bit refill)
 // ---------------------------------------------------------------------------
 class BitReader {
 public:
     BitReader(const u8* src, usize len) noexcept : m_data(src), m_len(len) {}
 
     void refill() noexcept {
+        if (m_bit_count <= 56 && m_len - m_pos >= 8u) [[likely]] {
+            m_bit_buf |= read_le64(m_data + m_pos) << as<u32>(m_bit_count);
+            m_pos += as<usize>((63 - m_bit_count) >> 3);
+            m_bit_count |= 56;
+            return;
+        }
         while (m_bit_count <= 56 && m_pos < m_len) {
             m_bit_buf |= as<u64>(m_data[m_pos++]) << as<u32>(m_bit_count);
             m_bit_count += 8;
@@ -102,12 +110,13 @@ public:
         if (m_len - m_pos < 2u) [[unlikely]] {
             return false;
         }
-        out = as<u16>(as<u16>(m_data[m_pos]) | (as<u16>(m_data[m_pos + 1u]) << 8u));
+        out = read_le16(m_data + m_pos);
         m_pos += 2u;
         return true;
     }
 
     [[nodiscard]] const u8* current_ptr() const noexcept { return m_data + m_pos; }
+    [[nodiscard]] const u8* end_ptr() const noexcept { return m_data + m_len; }
     [[nodiscard]] usize remaining_bytes() const noexcept { return (m_pos <= m_len) ? (m_len - m_pos) : 0u; }
     [[nodiscard]] usize consumed_bytes() const noexcept {
         return m_pos - as<usize>(m_bit_count / 8);
@@ -116,6 +125,18 @@ public:
     void skip_bytes(usize count) noexcept {
         KEEL_ASSERT(m_bit_count == 0 && count <= remaining_bytes());
         m_pos += count;
+    }
+
+    void export_raw(const u8*& ip, u64& bit_buf, i32& bit_count) const noexcept {
+        ip = m_data + m_pos;
+        bit_buf = m_bit_buf;
+        bit_count = m_bit_count;
+    }
+
+    void import_raw(const u8* ip, u64 bit_buf, i32 bit_count) noexcept {
+        m_pos = as<usize>(ip - m_data);
+        m_bit_buf = bit_buf;
+        m_bit_count = bit_count;
     }
 
 private:
@@ -127,25 +148,194 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// 2-level Fast Table-Driven Huffman Decoder (9-bit primary LUT + subtables)
+// Fast Code-Length Huffman Decoder (7-bit flat LUT for dynamic header trees)
 // ---------------------------------------------------------------------------
-class FastHuffman {
+class CodeLenHuff {
+public:
+    static constexpr i32 kMaxBits = 7;
+    static constexpr usize kLutSize = usize{1u} << 7u;
+    static constexpr u16 kInvalid = 0xFFFFu;
+
+    [[nodiscard]] ErrorCode build(const u8* lens, i32 count) noexcept {
+        for (usize i = 0u; i < kLutSize; ++i) m_lut[i] = kInvalid;
+
+        i32 bl_count[kMaxBits + 1] = {};
+        i32 max_len = 0;
+        for (i32 i = 0; i < count; ++i) {
+            const i32 len = as<i32>(lens[i]);
+            if (len > kMaxBits) [[unlikely]] return ErrorCode::InvalidData;
+            if (len > 0) {
+                ++bl_count[len];
+                if (len > max_len) max_len = len;
+            }
+        }
+        if (max_len == 0) [[unlikely]] return ErrorCode::InvalidData;
+
+        i32 left = 1;
+        for (i32 bits = 1; bits <= max_len; ++bits) {
+            left = (left << 1) - bl_count[bits];
+            if (left < 0) [[unlikely]] return ErrorCode::InvalidData;
+        }
+
+        u16 next_code[kMaxBits + 1] = {};
+        u16 code = 0u;
+        for (i32 bits = 1; bits <= max_len; ++bits) {
+            code = as<u16>((code + as<u16>(bl_count[bits - 1])) << 1u);
+            next_code[bits] = code;
+        }
+
+        for (i32 i = 0; i < count; ++i) {
+            const i32 len = as<i32>(lens[i]);
+            if (len == 0) continue;
+            const u16 rev = bit_reverse(next_code[len]++, len);
+            const u16 entry = as<u16>((as<u16>(i) << 8u) | as<u16>(len));
+            const usize step = usize{1u} << as<u32>(len);
+            for (usize idx = as<usize>(rev); idx < kLutSize; idx += step) {
+                if (m_lut[idx] != kInvalid) [[unlikely]] return ErrorCode::InvalidData;
+                m_lut[idx] = entry;
+            }
+        }
+        return ErrorCode::Ok;
+    }
+
+    [[nodiscard]] ErrorCode decode(BitReader& br, i32& sym_out) const noexcept {
+        const u64 bits = br.peek_bits();
+        const i32 avail = br.available_bits();
+        if (avail == 0) [[unlikely]] return ErrorCode::EndOfFile;
+
+        const u16 entry = m_lut[as<usize>(bits & (kLutSize - 1u))];
+        if (entry != kInvalid) [[likely]] {
+            const i32 clen = as<i32>(entry & 0xFFu);
+            if (clen > avail) [[unlikely]] return ErrorCode::EndOfFile;
+            br.consume_bits(clen);
+            sym_out = as<i32>(entry >> 8u);
+            return ErrorCode::Ok;
+        }
+        if (avail < kMaxBits) {
+            const u64 prefix = bits & ((u64{1u} << as<u32>(avail)) - 1u);
+            const usize step = usize{1u} << as<u32>(avail);
+            for (usize idx = as<usize>(prefix); idx < kLutSize; idx += step) {
+                if (m_lut[idx] != kInvalid) return ErrorCode::EndOfFile;
+            }
+        }
+        return ErrorCode::InvalidData;
+    }
+
+private:
+    u16 m_lut[kLutSize]{};
+};
+
+// ---------------------------------------------------------------------------
+// Pre-baked Single-Lookup Huffman Tables for Fast Inflate
+// Unified disjoint entry encoding:
+//   bits  0..4  : total_code_len (1..15) or sub_bits (1..6)
+//   bits  5..8  : extra_bits (0..13)
+//   bits  9..23 : literal (0..255), len_base (3..258), dist_base (1..24577), or sub_offset
+//   bits 27..31 : disjoint tag:
+//       kTagLitOrDist = 0x80000000u (sign bit < 0 -> fast literal in LitHuff, valid dist in DistHuff)
+//       kTagLen       = 0x40000000u (match length 257..285 in LitHuff)
+//       kTagSub       = 0x20000000u (subtable pointer in primary[])
+//       kTagEob       = 0x10000000u (end-of-block symbol 256)
+//       kTagInvalid   = 0x08000000u (reserved invalid symbol 286..287 or dist 30..31)
+//       0x00000000u                 (unassigned prefix)
+// ---------------------------------------------------------------------------
+constexpr u32 kHuffTagFast = 0x80000000u;
+constexpr u32 kHuffTagLen = 0x40000000u;
+constexpr u32 kHuffTagSub = 0x20000000u;
+constexpr u32 kHuffTagEob = 0x10000000u;
+constexpr u32 kHuffTagInvalidSym = 0x08000000u;
+
+template <i32 PrimaryBits, bool IsDist>
+class FastInflateHuff {
 public:
     static constexpr i32 kMaxBits = 15;
-    static constexpr i32 kPrimaryBits = 9;
-    static constexpr usize kPrimarySize = usize{1u} << as<u32>(kPrimaryBits);
+    static constexpr i32 kPrimaryBits = PrimaryBits;
+    static constexpr usize kPrimarySize = usize{1u} << as<u32>(PrimaryBits);
     static constexpr u64 kPrimaryMask = kPrimarySize - 1u;
 
-    // Entry encoding:
-    //   bits 0..7   : kind (0 = direct symbol, 1 = subtable, 0xFF = invalid)
-    //   bits 8..15  : code_len (for kind=0) or subtable_bits (for kind=1)
-    //   bits 16..31 : symbol (for kind=0) or subtable_offset (for kind=1)
-    static constexpr u32 kInvalidEntry = 0xFFu;
+    explicit FastInflateHuff(Arena& scratch) : m_sub(scratch, 256u) {}
 
-    explicit FastHuffman(Arena& scratch) : m_sub(scratch, 512u) {}
+    [[nodiscard]] static constexpr u32 make_leaf_entry(i32 sym, i32 total_len) noexcept {
+        if constexpr (!IsDist) {
+            if (sym < 256) {
+                return kHuffTagFast | (as<u32>(sym) << 9u) | as<u32>(total_len);
+            }
+            if (sym == 256) {
+                return kHuffTagEob | as<u32>(total_len);
+            }
+            if (sym <= 285) {
+                const i32 lidx = sym - 257;
+                return kHuffTagLen |
+                       (as<u32>(kLengthBase[lidx]) << 9u) |
+                       (as<u32>(kExtraLengthBits[lidx]) << 5u) |
+                       as<u32>(total_len);
+            }
+            return kHuffTagInvalidSym | as<u32>(total_len);
+        } else {
+            if (sym < 30) {
+                return kHuffTagFast |
+                       (as<u32>(kDistBase[sym]) << 9u) |
+                       (as<u32>(kExtraDistBits[sym]) << 5u) |
+                       as<u32>(total_len);
+            }
+            return kHuffTagInvalidSym | as<u32>(total_len);
+        }
+    }
+
+    void init_fixed() noexcept {
+        m_sub.clear();
+        m_empty = false;
+        if constexpr (!IsDist) {
+            static const auto kFixedLit = []() {
+                struct FixedLitPrimary {
+                    u32 primary[kPrimarySize]{};
+                } tbl{};
+                u8 lens[288]{};
+                for (i32 i = 0; i <= 143; ++i) lens[i] = 8u;
+                for (i32 i = 144; i <= 255; ++i) lens[i] = 9u;
+                for (i32 i = 256; i <= 279; ++i) lens[i] = 7u;
+                for (i32 i = 280; i <= 287; ++i) lens[i] = 8u;
+
+                i32 bl_count[16] = {};
+                for (i32 i = 0; i < 288; ++i) ++bl_count[lens[i]];
+                u16 next_code[16] = {};
+                u16 code = 0u;
+                for (i32 bits = 1; bits <= 9; ++bits) {
+                    code = as<u16>((code + as<u16>(bl_count[bits - 1])) << 1u);
+                    next_code[bits] = code;
+                }
+                for (i32 i = 0; i < 288; ++i) {
+                    const i32 len = as<i32>(lens[i]);
+                    const u16 rev = bit_reverse(next_code[len]++, len);
+                    const u32 entry = make_leaf_entry(i, len);
+                    const usize step = usize{1u} << as<u32>(len);
+                    for (usize idx = as<usize>(rev); idx < kPrimarySize; idx += step) {
+                        tbl.primary[idx] = entry;
+                    }
+                }
+                return tbl;
+            }();
+            mem_copy(m_primary, kFixedLit.primary, sizeof(m_primary));
+        } else {
+            static const auto kFixedDist = []() {
+                struct FixedDistPrimary {
+                    u32 primary[kPrimarySize]{};
+                } tbl{};
+                for (i32 i = 0; i < 32; ++i) {
+                    const u16 rev = bit_reverse(as<u16>(i), 5);
+                    const u32 entry = make_leaf_entry(i, 5);
+                    for (usize idx = as<usize>(rev); idx < kPrimarySize; idx += 32u) {
+                        tbl.primary[idx] = entry;
+                    }
+                }
+                return tbl;
+            }();
+            mem_copy(m_primary, kFixedDist.primary, sizeof(m_primary));
+        }
+    }
 
     [[nodiscard]] ErrorCode build(const u8* lens, i32 count, bool allow_empty = false) {
-        for (usize i = 0u; i < kPrimarySize; ++i) m_primary[i] = kInvalidEntry;
+        mem_zero(m_primary, sizeof(m_primary));
         m_sub.clear();
         m_empty = false;
 
@@ -153,9 +343,7 @@ public:
         i32 max_len = 0;
         for (i32 i = 0; i < count; ++i) {
             const i32 len = as<i32>(lens[i]);
-            if (len > kMaxBits) [[unlikely]] {
-                return ErrorCode::InvalidData;
-            }
+            if (len > kMaxBits) [[unlikely]] return ErrorCode::InvalidData;
             if (len > 0) {
                 ++bl_count[len];
                 if (len > max_len) max_len = len;
@@ -166,14 +354,10 @@ public:
             return allow_empty ? ErrorCode::Ok : ErrorCode::InvalidData;
         }
 
-        // Reject over-subscribed code length sets (RFC 1951 §3.2.2)
         i32 left = 1;
         for (i32 bits = 1; bits <= max_len; ++bits) {
-            left <<= 1;
-            left -= bl_count[bits];
-            if (left < 0) [[unlikely]] {
-                return ErrorCode::InvalidData;
-            }
+            left = (left << 1) - bl_count[bits];
+            if (left < 0) [[unlikely]] return ErrorCode::InvalidData;
         }
 
         u16 next_code[kMaxBits + 1] = {};
@@ -183,28 +367,30 @@ public:
             next_code[bits] = code;
         }
 
-        // Precompute canonical codes and allocate subtables for codes > kPrimaryBits.
         u16 sym_codes[320] = {};
         u8 sub_max_bits[kPrimarySize] = {};
+        bool has_sub = false;
         for (i32 i = 0; i < count; ++i) {
             const i32 len = as<i32>(lens[i]);
             if (len == 0) continue;
-            const u16 c = next_code[len]++;
-            const u16 rev = bit_reverse(c, len);
+            const u16 rev = bit_reverse(next_code[len]++, len);
             sym_codes[i] = rev;
             if (len > kPrimaryBits) {
+                has_sub = true;
                 const usize prefix = as<usize>(rev & kPrimaryMask);
                 const u8 extra = as<u8>(len - kPrimaryBits);
                 if (extra > sub_max_bits[prefix]) sub_max_bits[prefix] = extra;
             }
         }
 
-        for (usize p = 0u; p < kPrimarySize; ++p) {
-            if (sub_max_bits[p] > 0u) {
-                const usize sub_off = m_sub.size();
-                const usize sub_sz = usize{1u} << as<u32>(sub_max_bits[p]);
-                for (usize k = 0u; k < sub_sz; ++k) m_sub.push_back(kInvalidEntry);
-                m_primary[p] = (as<u32>(sub_off) << 16u) | (as<u32>(sub_max_bits[p]) << 8u) | 1u;
+        if (has_sub) {
+            for (usize p = 0u; p < kPrimarySize; ++p) {
+                if (sub_max_bits[p] > 0u) {
+                    const usize sub_off = m_sub.size();
+                    const usize sub_sz = usize{1u} << as<u32>(sub_max_bits[p]);
+                    for (usize k = 0u; k < sub_sz; ++k) m_sub.push_back(0u);
+                    m_primary[p] = kHuffTagSub | (as<u32>(sub_off) << 9u) | as<u32>(sub_max_bits[p]);
+                }
             }
         }
 
@@ -212,156 +398,147 @@ public:
             const i32 len = as<i32>(lens[i]);
             if (len == 0) continue;
             const u16 rev = sym_codes[i];
+            const u32 leaf = make_leaf_entry(i, len);
             if (len <= kPrimaryBits) {
-                const u32 entry = (as<u32>(i) << 16u) | (as<u32>(len) << 8u);
                 const usize step = usize{1u} << as<u32>(len);
                 for (usize idx = as<usize>(rev); idx < kPrimarySize; idx += step) {
-                    if (m_primary[idx] != kInvalidEntry) [[unlikely]] {
-                        return ErrorCode::InvalidData;
-                    }
-                    m_primary[idx] = entry;
+                    if (m_primary[idx] != 0u) [[unlikely]] return ErrorCode::InvalidData;
+                    m_primary[idx] = leaf;
                 }
             } else {
                 const usize prefix = as<usize>(rev & kPrimaryMask);
                 const u32 pentry = m_primary[prefix];
-                const usize sub_off = as<usize>(pentry >> 16u);
-                const i32 sub_bits = as<i32>((pentry >> 8u) & 0xFFu);
-                const usize sub_sz = usize{1u} << as<u32>(sub_bits);
-                const i32 extra = len - kPrimaryBits;
-                const u32 entry = (as<u32>(i) << 16u) | (as<u32>(extra) << 8u);
-                const usize step = usize{1u} << as<u32>(extra);
+                const usize sub_off = as<usize>((pentry >> 9u) & 0x7FFFu);
+                const u32 sub_bits = pentry & 0x1Fu;
+                const usize sub_sz = usize{1u} << sub_bits;
+                const u32 extra = as<u32>(len - kPrimaryBits);
+                const usize step = usize{1u} << extra;
                 for (usize idx = as<usize>(rev >> as<u32>(kPrimaryBits)); idx < sub_sz; idx += step) {
-                    if (m_sub[sub_off + idx] != kInvalidEntry) [[unlikely]] {
-                        return ErrorCode::InvalidData;
-                    }
-                    m_sub[sub_off + idx] = entry;
+                    if (m_sub[sub_off + idx] != 0u) [[unlikely]] return ErrorCode::InvalidData;
+                    m_sub[sub_off + idx] = leaf;
                 }
             }
         }
         return ErrorCode::Ok;
     }
 
-    [[nodiscard]] ErrorCode decode(BitReader& br, i32& sym_out) const noexcept {
-        if (m_empty) [[unlikely]] {
-            return ErrorCode::InvalidData;
-        }
+    // Boundary-safe exact leaf lookup for the tail loop (distinguishes truncated EOF vs InvalidData).
+    [[nodiscard]] ErrorCode decode_leaf_safe(BitReader& br, u32& leaf_out) const noexcept {
+        if (m_empty) [[unlikely]] return ErrorCode::InvalidData;
         const u64 bits = br.peek_bits();
         const i32 avail = br.available_bits();
-        if (avail == 0) [[unlikely]] {
-            return ErrorCode::EndOfFile;
-        }
-        const u32 entry = m_primary[as<usize>(bits & kPrimaryMask)];
-        const u32 kind = entry & 0xFFu;
-        if (kind == 0u) [[likely]] {
-            const i32 clen = as<i32>((entry >> 8u) & 0xFFu);
-            if (clen > avail) [[unlikely]] {
-                return ErrorCode::EndOfFile;
-            }
-            br.consume_bits(clen);
-            sym_out = as<i32>(entry >> 16u);
-            return ErrorCode::Ok;
-        }
-        if (kind == 1u) {
-            if (avail <= kPrimaryBits) [[unlikely]] {
-                return ErrorCode::EndOfFile;
-            }
-            const usize sub_off = as<usize>(entry >> 16u);
-            const i32 sub_bits = as<i32>((entry >> 8u) & 0xFFu);
-            const u64 sub_mask = (u64{1u} << as<u32>(sub_bits)) - 1u;
-            const u64 sub_val = (bits >> as<u32>(kPrimaryBits)) & sub_mask;
+        if (avail == 0) [[unlikely]] return ErrorCode::EndOfFile;
+
+        u32 entry = m_primary[as<usize>(bits & kPrimaryMask)];
+        if ((entry & kHuffTagSub) != 0u) {
+            if (avail <= kPrimaryBits) [[unlikely]] return ErrorCode::EndOfFile;
+            const usize sub_off = as<usize>((entry >> 9u) & 0x7FFFu);
+            const i32 sub_bits = as<i32>(entry & 0x1Fu);
+            const u64 sub_val = (bits >> as<u32>(kPrimaryBits)) & ((u64{1u} << as<u32>(sub_bits)) - 1u);
             const u32 sentry = m_sub[sub_off + as<usize>(sub_val)];
-            if ((sentry & 0xFFu) != 0u) [[unlikely]] {
+            if (sentry == 0u) [[unlikely]] {
                 const i32 rem_avail = avail - kPrimaryBits;
                 if (rem_avail < sub_bits) {
                     const u64 rmask = (u64{1u} << as<u32>(rem_avail)) - 1u;
                     const usize sub_sz = usize{1u} << as<u32>(sub_bits);
                     const usize step = usize{1u} << as<u32>(rem_avail);
                     for (usize idx = as<usize>(sub_val & rmask); idx < sub_sz; idx += step) {
-                        if ((m_sub[sub_off + idx] & 0xFFu) == 0u) {
-                            return ErrorCode::EndOfFile;
-                        }
+                        if (m_sub[sub_off + idx] != 0u) return ErrorCode::EndOfFile;
                     }
                 }
                 return ErrorCode::InvalidData;
             }
-            const i32 total_len = kPrimaryBits + as<i32>((sentry >> 8u) & 0xFFu);
-            if (total_len > avail) [[unlikely]] {
-                return ErrorCode::EndOfFile;
-            }
-            br.consume_bits(total_len);
-            sym_out = as<i32>(sentry >> 16u);
-            return ErrorCode::Ok;
-        }
-        // Distinguish truncated EOF (partial valid prefix) vs invalid code
-        if (avail < kPrimaryBits) {
-            // Check whether any code starting with the remaining `avail` bits exists
-            const u64 mask = (u64{1u} << as<u32>(avail)) - 1u;
-            const u64 prefix = bits & mask;
-            const usize step = usize{1u} << as<u32>(avail);
-            for (usize idx = as<usize>(prefix); idx < kPrimarySize; idx += step) {
-                if (m_primary[idx] != kInvalidEntry) {
-                    return ErrorCode::EndOfFile;
+            entry = sentry;
+        } else if (entry == 0u) [[unlikely]] {
+            if (avail < kPrimaryBits) {
+                const u64 prefix = bits & ((u64{1u} << as<u32>(avail)) - 1u);
+                const usize step = usize{1u} << as<u32>(avail);
+                for (usize idx = as<usize>(prefix); idx < kPrimarySize; idx += step) {
+                    if (m_primary[idx] != 0u) return ErrorCode::EndOfFile;
                 }
             }
+            return ErrorCode::InvalidData;
         }
-        return ErrorCode::InvalidData;
+
+        const i32 total_len = as<i32>(entry & 0x1Fu);
+        if (total_len > avail) [[unlikely]] return ErrorCode::EndOfFile;
+        if ((entry & kHuffTagInvalidSym) != 0u) [[unlikely]] return ErrorCode::InvalidData;
+        br.consume_bits(total_len);
+        leaf_out = entry;
+        return ErrorCode::Ok;
     }
 
+    [[nodiscard]] const u32* primary_data() const noexcept { return m_primary; }
+    [[nodiscard]] const u32* sub_data() const noexcept { return m_sub.data(); }
+    [[nodiscard]] bool is_empty() const noexcept { return m_empty; }
+
 private:
-    u32 m_primary[kPrimarySize] = {};
+    u32 m_primary[kPrimarySize]{};
     ArenaArray<u32> m_sub;
     bool m_empty = true;
 };
 
-void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
-    u8 lit_lens[288];
-    for (i32 i = 0; i <= 143; ++i) lit_lens[i] = 8u;
-    for (i32 i = 144; i <= 255; ++i) lit_lens[i] = 9u;
-    for (i32 i = 256; i <= 279; ++i) lit_lens[i] = 7u;
-    for (i32 i = 280; i <= 287; ++i) lit_lens[i] = 8u;
-    [[maybe_unused]] const ErrorCode ec1 = lit_tree.build(lit_lens, 288);
-    KEEL_ASSERT(ec1 == ErrorCode::Ok);
+using FastLitHuff = FastInflateHuff<10, false>;
+using FastDistHuff = FastInflateHuff<9, true>;
 
-    u8 dist_lens[32];
-    for (i32 i = 0; i < 32; ++i) dist_lens[i] = 5u;
-    [[maybe_unused]] const ErrorCode ec2 = dist_tree.build(dist_lens, 32);
-    KEEL_ASSERT(ec2 == ErrorCode::Ok);
-}
+// Unified fast raw-pointer / dynamically-growing Inflate engine.
+// When `grow_arr == nullptr`, decodes strictly within `dst_buf[0 .. dst_cap)` with zero heap allocations.
+// When `grow_arr != nullptr`, grows `grow_arr` geometrically up to `max_output_bytes` if needed.
+[[nodiscard]] ErrorCode inflate_raw_core(ByteRef src,
+                                         u8*& dst_buf,
+                                         usize& dst_cap,
+                                         Array<u8>* grow_arr,
+                                         usize max_output_bytes,
+                                         usize& wp,
+                                         usize* out_consumed,
+                                         Allocator* scratch_fallback) {
+    ArenaTemp scratch = get_scratch(scratch_fallback);
+    FastLitHuff lit_tree(scratch.arena());
+    FastDistHuff dist_tree(scratch.arena());
+    CodeLenHuff cl_tree{};
 
-[[nodiscard]] Result<Array<u8>> inflate_raw_impl(ByteRef src, const InflateOptions& opts,
-                                                 Allocator* alloc, usize* out_consumed) {
-    Allocator* dst_alloc = alloc ? alloc : default_allocator();
-    Array<u8> out(dst_alloc);
-
-    if (opts.expected_size_hint > 0u) {
-        constexpr usize kMaxInitialReserve = 16ULL * 1024u * 1024u;
-        usize reserve_cap = keel::min(opts.expected_size_hint, kMaxInitialReserve);
-        if (opts.max_output_bytes > 0u) {
-            reserve_cap = keel::min(reserve_cap, opts.max_output_bytes);
+    auto ensure_out_room = [&](usize add_bytes) -> ErrorCode {
+        if (max_output_bytes > 0u && (add_bytes > max_output_bytes || wp > max_output_bytes - add_bytes)) [[unlikely]] {
+            return ErrorCode::OutOfRange;
         }
-        out.reserve(reserve_cap);
-    }
-
-    auto exceeds_cap = [&](usize add_bytes) noexcept -> bool {
-        if (opts.max_output_bytes == 0u) return false;
-        return add_bytes > opts.max_output_bytes || out.size() > (opts.max_output_bytes - add_bytes);
+        const usize needed = wp + add_bytes;
+        if (needed <= dst_cap) [[likely]] {
+            return ErrorCode::Ok;
+        }
+        if (grow_arr == nullptr) [[unlikely]] {
+            return ErrorCode::OutOfRange;
+        }
+        usize new_cap = (dst_cap == 0u) ? 4096u : dst_cap;
+        while (new_cap < needed) {
+            if (new_cap > Limits<usize>::kMax / 2u) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        // Leave 280B slack where allowed so fast wildcard inner loop runs to the end of the block
+        const usize slack_cap = (new_cap <= Limits<usize>::kMax - 280u) ? (new_cap + 280u) : new_cap;
+        if (max_output_bytes > 0u && new_cap > max_output_bytes) {
+            new_cap = max_output_bytes;
+        } else if (max_output_bytes == 0u || slack_cap <= max_output_bytes) {
+            new_cap = slack_cap;
+        }
+        grow_arr->resize(new_cap);
+        dst_buf = grow_arr->data();
+        dst_cap = grow_arr->size();
+        return ErrorCode::Ok;
     };
-
-    ArenaTemp scratch = get_scratch(dst_alloc);
-    FastHuffman lit_tree(scratch.arena());
-    FastHuffman dist_tree(scratch.arena());
-    FastHuffman cl_tree(scratch.arena());
 
     BitReader br(src.data(), src.size());
     bool bfinal = false;
 
     while (!bfinal) {
-        u32 bfinal_bit = 0u;
-        u32 btype = 0u;
-        if (!br.read_bits(1, bfinal_bit) || !br.read_bits(2, btype)) [[unlikely]] {
+        u32 hdr_bits = 0u;
+        if (!br.read_bits(3, hdr_bits)) [[unlikely]] {
             return ErrorCode::EndOfFile;
         }
-        bfinal = (bfinal_bit != 0u);
+        bfinal = (hdr_bits & 1u) != 0u;
+        const u32 btype = hdr_bits >> 1u;
 
         if (btype == 0u) {
             u16 blen = 0u;
@@ -375,27 +552,25 @@ void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
             if (br.remaining_bytes() < blen) [[unlikely]] {
                 return ErrorCode::EndOfFile;
             }
-            if (exceeds_cap(blen)) [[unlikely]] {
-                return ErrorCode::OutOfRange;
-            }
             if (blen > 0u) {
-                out.append(ArrayRef<u8>(br.current_ptr(), blen));
+                const ErrorCode rc = ensure_out_room(blen);
+                if (rc != ErrorCode::Ok) [[unlikely]] return rc;
+                mem_copy(dst_buf + wp, br.current_ptr(), blen);
+                wp += blen;
                 br.skip_bytes(blen);
             }
         } else if (btype == 1u || btype == 2u) {
             if (btype == 1u) {
-                build_fixed_trees(lit_tree, dist_tree);
+                lit_tree.init_fixed();
+                dist_tree.init_fixed();
             } else {
-                u32 hlit_raw = 0u;
-                u32 hdist_raw = 0u;
-                u32 hclen_raw = 0u;
-                if (!br.read_bits(5, hlit_raw) || !br.read_bits(5, hdist_raw) || !br.read_bits(4, hclen_raw))
-                    [[unlikely]] {
+                u32 hdr14 = 0u;
+                if (!br.read_bits(14, hdr14)) [[unlikely]] {
                     return ErrorCode::EndOfFile;
                 }
-                const i32 hlit = as<i32>(hlit_raw) + 257;
-                const i32 hdist = as<i32>(hdist_raw) + 1;
-                const i32 hclen = as<i32>(hclen_raw) + 4;
+                const i32 hlit = as<i32>(hdr14 & 0x1Fu) + 257;
+                const i32 hdist = as<i32>((hdr14 >> 5u) & 0x1Fu) + 1;
+                const i32 hclen = as<i32>((hdr14 >> 10u) & 0x0Fu) + 4;
                 if (hlit > 286 || hdist > 30) [[unlikely]] {
                     return ErrorCode::InvalidData;
                 }
@@ -410,9 +585,7 @@ void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
                 }
 
                 const ErrorCode cl_ec = cl_tree.build(cl_code_lens, 19);
-                if (cl_ec != ErrorCode::Ok) [[unlikely]] {
-                    return cl_ec;
-                }
+                if (cl_ec != ErrorCode::Ok) [[unlikely]] return cl_ec;
 
                 const i32 total_codes = hlit + hdist;
                 u8 all_lens[320] = {};
@@ -420,125 +593,216 @@ void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
                 while (idx < total_codes) {
                     i32 sym = 0;
                     const ErrorCode dec_ec = cl_tree.decode(br, sym);
-                    if (dec_ec != ErrorCode::Ok) [[unlikely]] {
-                        return dec_ec;
-                    }
+                    if (dec_ec != ErrorCode::Ok) [[unlikely]] return dec_ec;
+
                     if (sym < 16) {
                         all_lens[idx++] = as<u8>(sym);
                     } else if (sym == 16) {
-                        if (idx == 0) [[unlikely]] {
-                            return ErrorCode::InvalidData;
-                        }
+                        if (idx == 0) [[unlikely]] return ErrorCode::InvalidData;
                         u32 rep_extra = 0u;
-                        if (!br.read_bits(2, rep_extra)) [[unlikely]] {
-                            return ErrorCode::EndOfFile;
-                        }
+                        if (!br.read_bits(2, rep_extra)) [[unlikely]] return ErrorCode::EndOfFile;
                         const i32 rep = as<i32>(rep_extra) + 3;
-                        if (idx + rep > total_codes) [[unlikely]] {
-                            return ErrorCode::InvalidData;
-                        }
+                        if (idx + rep > total_codes) [[unlikely]] return ErrorCode::InvalidData;
                         const u8 prev = all_lens[idx - 1];
-                        for (i32 r = 0; r < rep; ++r) {
-                            all_lens[idx++] = prev;
-                        }
+                        for (i32 r = 0; r < rep; ++r) all_lens[idx++] = prev;
                     } else if (sym == 17 || sym == 18) {
                         u32 rep_extra = 0u;
                         const i32 extra_bits = (sym == 17) ? 3 : 7;
                         const i32 base_rep = (sym == 17) ? 3 : 11;
-                        if (!br.read_bits(extra_bits, rep_extra)) [[unlikely]] {
-                            return ErrorCode::EndOfFile;
-                        }
+                        if (!br.read_bits(extra_bits, rep_extra)) [[unlikely]] return ErrorCode::EndOfFile;
                         const i32 rep = as<i32>(rep_extra) + base_rep;
-                        if (idx + rep > total_codes) [[unlikely]] {
-                            return ErrorCode::InvalidData;
-                        }
-                        for (i32 r = 0; r < rep; ++r) {
-                            all_lens[idx++] = 0u;
-                        }
+                        if (idx + rep > total_codes) [[unlikely]] return ErrorCode::InvalidData;
+                        for (i32 r = 0; r < rep; ++r) all_lens[idx++] = 0u;
                     } else {
                         return ErrorCode::InvalidData;
                     }
                 }
 
-                if (all_lens[256] == 0u) [[unlikely]] {
-                    return ErrorCode::InvalidData;
-                }
+                if (all_lens[256] == 0u) [[unlikely]] return ErrorCode::InvalidData;
 
                 const ErrorCode lit_ec = lit_tree.build(all_lens, hlit);
-                if (lit_ec != ErrorCode::Ok) [[unlikely]] {
-                    return lit_ec;
-                }
+                if (lit_ec != ErrorCode::Ok) [[unlikely]] return lit_ec;
                 const ErrorCode dist_ec = dist_tree.build(all_lens + hlit, hdist, true);
-                if (dist_ec != ErrorCode::Ok) [[unlikely]] {
-                    return dist_ec;
-                }
+                if (dist_ec != ErrorCode::Ok) [[unlikely]] return dist_ec;
             }
 
+            const u32* const lit_primary = lit_tree.primary_data();
+            const u32* const lit_sub = lit_tree.sub_data();
+            const u32* const dist_primary = dist_tree.primary_data();
+            const u32* const dist_sub = dist_tree.sub_data();
+            const bool dist_empty = dist_tree.is_empty();
+            const u8* const ip_end = br.end_ptr();
+
             while (true) {
-                i32 sym = 0;
-                const ErrorCode sym_ec = lit_tree.decode(br, sym);
-                if (sym_ec != ErrorCode::Ok) [[unlikely]] {
-                    return sym_ec;
+                // Fast register-resident inner loop when >= 16 input bytes and >= 276 output bytes remain!
+                const usize out_limit = (max_output_bytes > 0u)
+                    ? keel::min<usize>(dst_cap, max_output_bytes)
+                    : dst_cap;
+
+                if (br.remaining_bytes() >= 16u && out_limit - wp >= 276u) [[likely]] {
+                    const u8* ip = nullptr;
+                    u64 bit_buf = 0u;
+                    i32 bit_count = 0;
+                    br.export_raw(ip, bit_buf, bit_count);
+
+                    u8* const out_base = dst_buf;
+                    u8* op = out_base + wp;
+                    u8* const op_fast_limit = out_base + out_limit - 276u;
+                    const u8* const ip_fast_limit = ip_end - 16u;
+                    bool hit_eob = false;
+
+                    while (ip <= ip_fast_limit && op <= op_fast_limit) {
+                        if (bit_count <= 56) {
+                            bit_buf |= read_le64(ip) << as<u32>(bit_count);
+                            ip += as<usize>((63 - bit_count) >> 3);
+                            bit_count |= 56;
+                        }
+
+                        u32 entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
+                        if (as<i32>(entry) < 0) [[likely]] {
+                            // Fast primary literal #1
+                            *op++ = as<u8>(entry >> 9u);
+                            const u32 c1 = entry & 0x1Fu;
+                            bit_buf >>= c1;
+                            bit_count -= as<i32>(c1);
+
+                            // Opportunistic primary literal #2 (46+ bits still in bit_buf)
+                            entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
+                            if (as<i32>(entry) < 0) [[likely]] {
+                                *op++ = as<u8>(entry >> 9u);
+                                const u32 c2 = entry & 0x1Fu;
+                                bit_buf >>= c2;
+                                bit_count -= as<i32>(c2);
+
+                                // Opportunistic primary literal #3 (36+ bits still in bit_buf)
+                                entry = lit_primary[as<usize>(bit_buf & FastLitHuff::kPrimaryMask)];
+                                if (as<i32>(entry) < 0) [[likely]] {
+                                    *op++ = as<u8>(entry >> 9u);
+                                    const u32 c3 = entry & 0x1Fu;
+                                    bit_buf >>= c3;
+                                    bit_count -= as<i32>(c3);
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Resolve rare (>10-bit) subtable entry
+                        if ((entry & kHuffTagSub) != 0u) [[unlikely]] {
+                            const u32 sb = entry & 0x1Fu;
+                            const usize soff = as<usize>((entry >> 9u) & 0x7FFFu);
+                            entry = lit_sub[soff + as<usize>((bit_buf >> FastLitHuff::kPrimaryBits) &
+                                                             ((u64{1u} << sb) - 1u))];
+                            if (as<i32>(entry) < 0) {
+                                *op++ = as<u8>(entry >> 9u);
+                                const u32 cl = entry & 0x1Fu;
+                                bit_buf >>= cl;
+                                bit_count -= as<i32>(cl);
+                                continue;
+                            }
+                        }
+
+                        if ((entry & kHuffTagLen) != 0u) [[likely]] {
+                            // Length + extra_bits (<= 20 bits; bit_count >= 56 here!)
+                            const u32 lclen = entry & 0x1Fu;
+                            const u32 lebits = (entry >> 5u) & 0x0Fu;
+                            const usize length = as<usize>((entry >> 9u) & 0x7FFFu) +
+                                                 as<usize>((bit_buf >> lclen) & ((u64{1u} << lebits) - 1u));
+                            const u32 total_lbits = lclen + lebits;
+                            bit_buf >>= total_lbits;
+                            bit_count -= as<i32>(total_lbits);
+
+                            // Distance + extra_bits (<= 28 bits; bit_count >= 36 >= 28 here!)
+                            if (dist_empty) [[unlikely]] return ErrorCode::InvalidData;
+                            u32 dentry = dist_primary[as<usize>(bit_buf & FastDistHuff::kPrimaryMask)];
+                            if ((dentry & kHuffTagSub) != 0u) [[unlikely]] {
+                                const u32 dsb = dentry & 0x1Fu;
+                                const usize dsoff = as<usize>((dentry >> 9u) & 0x7FFFu);
+                                dentry = dist_sub[dsoff + as<usize>((bit_buf >> FastDistHuff::kPrimaryBits) &
+                                                                    ((u64{1u} << dsb) - 1u))];
+                            }
+                            if (as<i32>(dentry) >= 0) [[unlikely]] {
+                                return ErrorCode::InvalidData;
+                            }
+
+                            const u32 dclen = dentry & 0x1Fu;
+                            const u32 debits = (dentry >> 5u) & 0x0Fu;
+                            const usize dist = as<usize>((dentry >> 9u) & 0x7FFFu) +
+                                               as<usize>((bit_buf >> dclen) & ((u64{1u} << debits) - 1u));
+                            const u32 total_dbits = dclen + debits;
+                            bit_buf >>= total_dbits;
+                            bit_count -= as<i32>(total_dbits);
+
+                            if (dist > as<usize>(op - out_base)) [[unlikely]] {
+                                return ErrorCode::InvalidData;
+                            }
+
+                            // Safe 16-byte wildcard match copy (op_end - op >= 276 >= 258 + 16)
+                            detail::copy_lz_match_wild16(op, dist, length);
+                            op += length;
+                            continue;
+                        }
+
+                        if ((entry & kHuffTagEob) != 0u) {
+                            const u32 cl = entry & 0x1Fu;
+                            bit_buf >>= cl;
+                            bit_count -= as<i32>(cl);
+                            hit_eob = true;
+                            break;
+                        }
+
+                        return ErrorCode::InvalidData;
+                    }
+
+                    wp = as<usize>(op - out_base);
+                    br.import_raw(ip, bit_buf, bit_count);
+                    if (hit_eob) break;
+
+                    // If we stopped only because growable output buffer ran low, expand and re-enter fast loop!
+                    if (grow_arr != nullptr && br.remaining_bytes() >= 16u && out_limit - wp < 276u) {
+                        if (max_output_bytes == 0u || wp + 276u <= max_output_bytes) {
+                            const ErrorCode grow_ec = ensure_out_room(276u);
+                            if (grow_ec == ErrorCode::Ok) continue;
+                        }
+                    }
                 }
 
-                if (sym < 256) [[likely]] {
-                    if (exceeds_cap(1u)) [[unlikely]] {
-                        return ErrorCode::OutOfRange;
-                    }
-                    out.push_back(as<u8>(sym));
-                } else if (sym == 256) {
+                // Boundary-exact tail decode step
+                u32 leaf = 0u;
+                const ErrorCode sym_ec = lit_tree.decode_leaf_safe(br, leaf);
+                if (sym_ec != ErrorCode::Ok) [[unlikely]] return sym_ec;
+
+                if (as<i32>(leaf) < 0) [[likely]] {
+                    const ErrorCode rc = ensure_out_room(1u);
+                    if (rc != ErrorCode::Ok) [[unlikely]] return rc;
+                    dst_buf[wp++] = as<u8>(leaf >> 9u);
+                } else if ((leaf & kHuffTagEob) != 0u) {
                     break;
-                } else if (sym <= 285) {
-                    const i32 len_idx = sym - 257;
-                    usize length = as<usize>(kLengthBase[len_idx]);
-                    const i32 extra_bits = kExtraLengthBits[len_idx];
+                } else if ((leaf & kHuffTagLen) != 0u) {
+                    usize length = as<usize>((leaf >> 9u) & 0x7FFFu);
+                    const i32 extra_bits = as<i32>((leaf >> 5u) & 0x0Fu);
                     if (extra_bits > 0) {
                         u32 extra_val = 0u;
-                        if (!br.read_bits(extra_bits, extra_val)) [[unlikely]] {
-                            return ErrorCode::EndOfFile;
-                        }
+                        if (!br.read_bits(extra_bits, extra_val)) [[unlikely]] return ErrorCode::EndOfFile;
                         length += as<usize>(extra_val);
                     }
 
-                    i32 dist_sym = 0;
-                    const ErrorCode dist_ec = dist_tree.decode(br, dist_sym);
-                    if (dist_ec != ErrorCode::Ok) [[unlikely]] {
-                        return dist_ec;
-                    }
-                    if (dist_sym < 0 || dist_sym >= 30) [[unlikely]] {
-                        return ErrorCode::InvalidData;
-                    }
+                    u32 dleaf = 0u;
+                    const ErrorCode dist_ec = dist_tree.decode_leaf_safe(br, dleaf);
+                    if (dist_ec != ErrorCode::Ok) [[unlikely]] return dist_ec;
 
-                    usize dist = as<usize>(kDistBase[dist_sym]);
-                    const i32 extra_dist_bits = kExtraDistBits[dist_sym];
+                    usize dist = as<usize>((dleaf >> 9u) & 0x7FFFu);
+                    const i32 extra_dist_bits = as<i32>((dleaf >> 5u) & 0x0Fu);
                     if (extra_dist_bits > 0) {
                         u32 extra_val = 0u;
-                        if (!br.read_bits(extra_dist_bits, extra_val)) [[unlikely]] {
-                            return ErrorCode::EndOfFile;
-                        }
+                        if (!br.read_bits(extra_dist_bits, extra_val)) [[unlikely]] return ErrorCode::EndOfFile;
                         dist += as<usize>(extra_val);
                     }
 
-                    if (dist > out.size()) [[unlikely]] {
-                        return ErrorCode::InvalidData;
-                    }
-                    if (exceeds_cap(length)) [[unlikely]] {
-                        return ErrorCode::OutOfRange;
-                    }
-
-                    const usize old_size = out.size();
-                    out.resize(old_size + length);
-                    u8* dst = out.data() + old_size;
-                    const u8* copy_src = dst - dist;
-                    if (dist >= length) {
-                        mem_copy(dst, copy_src, length);
-                    } else if (dist == 1u) {
-                        mem_set(dst, *copy_src, length);
-                    } else {
-                        for (usize k = 0u; k < length; ++k) {
-                            dst[k] = copy_src[k];
-                        }
-                    }
+                    if (dist > wp) [[unlikely]] return ErrorCode::InvalidData;
+                    const ErrorCode rc = ensure_out_room(length);
+                    if (rc != ErrorCode::Ok) [[unlikely]] return rc;
+                    detail::copy_lz_match_exact(dst_buf + wp, dist, length);
+                    wp += length;
                 } else {
                     return ErrorCode::InvalidData;
                 }
@@ -551,29 +815,82 @@ void build_fixed_trees(FastHuffman& lit_tree, FastHuffman& dist_tree) {
     if (out_consumed) {
         *out_consumed = br.consumed_bytes();
     }
+    return ErrorCode::Ok;
+}
+
+[[nodiscard]] Result<Array<u8>> inflate_raw_impl(ByteRef src, const InflateOptions& opts,
+                                                 Allocator* alloc, usize* out_consumed) {
+    Allocator* dst_alloc = alloc ? alloc : default_allocator();
+    Array<u8> out(dst_alloc);
+
+    if (!src.empty()) {
+        constexpr usize kMaxInitial = 16ULL * 1024u * 1024u;
+        usize init_cap = 0u;
+        if (opts.expected_size_hint > 0u) {
+            const usize with_slack = (opts.expected_size_hint <= Limits<usize>::kMax - 280u)
+                ? (opts.expected_size_hint + 280u)
+                : opts.expected_size_hint;
+            init_cap = keel::min(with_slack, kMaxInitial + 280u);
+        } else {
+            init_cap = keel::clamp<usize>(src.size() * 4u, 288u, 65536u);
+        }
+        if (opts.max_output_bytes > 0u && init_cap > opts.max_output_bytes) {
+            init_cap = opts.max_output_bytes;
+        }
+        if (init_cap > 0u) {
+            out.resize(init_cap);
+        }
+    }
+
+    u8* dst_buf = out.data();
+    usize dst_cap = out.size();
+    usize wp = 0u;
+    const ErrorCode ec = inflate_raw_core(src, dst_buf, dst_cap, &out, opts.max_output_bytes,
+                                          wp, out_consumed, dst_alloc);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        return ec;
+    }
+    out.resize(wp);
     return out;
 }
 
 // ---------------------------------------------------------------------------
-// Deflate BitWriter + Fixed & Dynamic Huffman Encoder
+// Deflate 64-bit BitWriter + Fixed & Dynamic Huffman Encoder
 // ---------------------------------------------------------------------------
+struct HuffCode {
+    u16 bits = 0u;
+    u8 len = 0u;
+};
+
+struct Token {
+    u16 lit_or_len; // 0..255 literal when dist==0; 3..258 length when dist>0
+    u16 dist;       // 0 for literal, 1..32768 for match
+};
+
 class BitWriter {
 public:
-    BitWriter(Array<u8>& dst, u32& bit_buf, i32& bit_count) noexcept
+    BitWriter(Array<u8>& dst, u64& bit_buf, i32& bit_count) noexcept
         : m_bytes(dst), m_bit_buf(bit_buf), m_bit_count(bit_count) {}
 
     void write_bits(u32 val, i32 n) {
-        KEEL_ASSERT(n >= 0 && n <= 24);
-        m_bit_buf |= (val << as<u32>(m_bit_count));
+        KEEL_ASSERT(n >= 0 && n <= 32);
+        m_bit_buf |= (as<u64>(val) << as<u32>(m_bit_count));
         m_bit_count += n;
+        if (m_bit_count >= 32) {
+            u8 tmp[4];
+            write_le32(tmp, as<u32>(m_bit_buf));
+            m_bytes.append(ByteRef(tmp, 4u));
+            m_bit_buf >>= 32u;
+            m_bit_count -= 32;
+        }
+    }
+
+    void align_to_byte() {
         while (m_bit_count >= 8) {
             m_bytes.push_back(as<u8>(m_bit_buf & 0xFFu));
             m_bit_buf >>= 8u;
             m_bit_count -= 8;
         }
-    }
-
-    void align_to_byte() {
         if (m_bit_count > 0) {
             m_bytes.push_back(as<u8>(m_bit_buf & 0xFFu));
             m_bit_buf = 0u;
@@ -584,21 +901,100 @@ public:
     void write_bytes(const u8* data, usize len) {
         align_to_byte();
         if (len > 0u) {
-            m_bytes.append(ArrayRef<u8>(data, len));
+            m_bytes.append(ByteRef(data, len));
         }
+    }
+
+    // Reserves exact block capacity once and emits all tokens via register-resident 64-bit buffer + 32-bit stores.
+    template <typename DistCodeFn>
+    void emit_tokens_fast(const Token* tokens, usize num_tokens,
+                          const HuffCode* lit_codes,
+                          DistCodeFn&& get_dist_code,
+                          u64 approx_payload_bits,
+                          const u8* len_idx_lut,
+                          const u8* dist_small_lut) {
+        const usize old_size = m_bytes.size();
+        const usize add_bytes = as<usize>((as<u64>(m_bit_count) + approx_payload_bits + 128ULL) >> 3u);
+        m_bytes.resize(old_size + add_bytes);
+
+        u8* op = m_bytes.data() + old_size;
+        u64 bit_buf = m_bit_buf;
+        i32 bit_count = m_bit_count;
+
+        auto find_didx = [&](u16 dist) noexcept -> i32 {
+            if (dist <= 512u) return as<i32>(dist_small_lut[dist]);
+            i32 idx = 16;
+            for (i32 i = 17; i < 30; ++i) {
+                if (as<u16>(kDistBase[i]) <= dist) idx = i;
+                else break;
+            }
+            return idx;
+        };
+
+        for (usize t = 0u; t < num_tokens; ++t) {
+            const Token tok = tokens[t];
+            if (tok.dist == 0u) [[likely]] {
+                const HuffCode lc = lit_codes[tok.lit_or_len];
+                bit_buf |= as<u64>(lc.bits) << as<u32>(bit_count);
+                bit_count += as<i32>(lc.len);
+                if (bit_count >= 32) {
+                    write_le32(op, as<u32>(bit_buf));
+                    op += 4u;
+                    bit_buf >>= 32u;
+                    bit_count -= 32;
+                }
+            } else {
+                const i32 lidx = as<i32>(len_idx_lut[tok.lit_or_len]);
+                const HuffCode lc = lit_codes[257 + lidx];
+                const i32 el = kExtraLengthBits[lidx];
+                const u64 lword = as<u64>(lc.bits) |
+                                  (as<u64>(tok.lit_or_len - as<u16>(kLengthBase[lidx])) << as<u32>(lc.len));
+                bit_buf |= lword << as<u32>(bit_count);
+                bit_count += as<i32>(lc.len) + el;
+                if (bit_count >= 32) {
+                    write_le32(op, as<u32>(bit_buf));
+                    op += 4u;
+                    bit_buf >>= 32u;
+                    bit_count -= 32;
+                }
+
+                const i32 didx = find_didx(tok.dist);
+                const HuffCode dc = get_dist_code(didx);
+                const i32 ed = kExtraDistBits[didx];
+                const u64 dword = as<u64>(dc.bits) |
+                                  (as<u64>(tok.dist - as<u16>(kDistBase[didx])) << as<u32>(dc.len));
+                bit_buf |= dword << as<u32>(bit_count);
+                bit_count += as<i32>(dc.len) + ed;
+                if (bit_count >= 32) {
+                    write_le32(op, as<u32>(bit_buf));
+                    op += 4u;
+                    bit_buf >>= 32u;
+                    bit_count -= 32;
+                }
+            }
+        }
+
+        const HuffCode eob = lit_codes[256];
+        bit_buf |= as<u64>(eob.bits) << as<u32>(bit_count);
+        bit_count += as<i32>(eob.len);
+        if (bit_count >= 32) {
+            write_le32(op, as<u32>(bit_buf));
+            op += 4u;
+            bit_buf >>= 32u;
+            bit_count -= 32;
+        }
+
+        m_bit_buf = bit_buf;
+        m_bit_count = bit_count;
+        m_bytes.resize(as<usize>(op - m_bytes.data()));
     }
 
     [[nodiscard]] i32 pending_bits() const noexcept { return m_bit_count; }
 
 private:
     Array<u8>& m_bytes;
-    u32& m_bit_buf;
+    u64& m_bit_buf;
     i32& m_bit_count;
-};
-
-struct HuffCode {
-    u16 bits = 0u;
-    u8 len = 0u;
 };
 
 struct FixedLitTable {
@@ -677,7 +1073,6 @@ void build_huffman_lengths(const u32* freqs, i32 num_syms, i32 max_bits, u8* len
         i16 right;
     };
 
-    // Max 286 leaves -> max 571 nodes
     Node nodes[576]{};
     i16 heap[288]{};
     i32 heap_sz = 0;
@@ -740,7 +1135,6 @@ void build_huffman_lengths(const u32* freqs, i32 num_syms, i32 max_bits, u8* len
         heap_push(p);
     }
 
-    // BFS/stack depth calculation
     i16 stk_node[576]{};
     u8 stk_depth[576]{};
     i32 sp = 0;
@@ -772,14 +1166,12 @@ void build_huffman_lengths(const u32* freqs, i32 num_syms, i32 max_bits, u8* len
 
     if (!needs_limit) return;
 
-    // Enforce exact Kraft equality sum(2^(max_bits - L_i)) == 2^max_bits
     const u32 target = u32{1u} << as<u32>(max_bits);
     u32 kraft = 0u;
     for (i32 i = 0; i < num_syms; ++i) {
         if (lens_out[i] > 0u) kraft += u32{1u} << as<u32>(max_bits - as<i32>(lens_out[i]));
     }
 
-    // Overflow: lengthen symbols with len < max_bits (preferring lower frequencies)
     while (kraft > target) {
         i32 best_sym = -1;
         for (i32 i = 0; i < num_syms; ++i) {
@@ -796,7 +1188,6 @@ void build_huffman_lengths(const u32* freqs, i32 num_syms, i32 max_bits, u8* len
         kraft -= delta;
     }
 
-    // Underflow: shorten symbols where it fits (preferring higher frequencies)
     while (kraft < target) {
         i32 best_sym = -1;
         for (i32 i = 0; i < num_syms; ++i) {
@@ -835,11 +1226,6 @@ void build_canonical_codes(const u8* lens, i32 count, HuffCode* codes_out) noexc
         }
     }
 }
-
-struct Token {
-    u16 lit_or_len; // 0..255 literal when dist==0; 3..258 length when dist>0
-    u16 dist;       // 0 for literal, 1..32768 for match
-};
 
 struct RleCode {
     u8 sym;
@@ -912,148 +1298,73 @@ void write_stored_blocks(BitWriter& bw, const u8* data, usize len, bool is_final
     }
 }
 
-// Emits one Deflate block for `data[block_start .. block_start + block_len]`,
-// using prior history `data[0 .. block_start]` (up to 32 KiB) for LZ77 matching.
-void deflate_block(BitWriter& bw, const u8* data, usize block_start, usize block_len,
-                   i32 level, bool is_final, Allocator* scratch_fallback) {
-    if (level <= 0 || block_len == 0u) {
-        write_stored_blocks(bw, data + block_start, block_len, is_final);
-        return;
-    }
+[[nodiscard]] inline usize deflate_hash4(u32 v, u32 hash_bits) noexcept {
+    return as<usize>((v * 0x1E35A7BDu) >> (32u - hash_bits));
+}
 
-    constexpr usize kHashSize = 32768u;
-    constexpr usize kWindowSize = 32768u;
-    constexpr usize kMinMatch = 3u;
-    constexpr usize kMaxMatch = 258u;
-    const usize total_end = block_start + block_len;
+[[nodiscard]] inline usize deflate_hash3(const u8* p) noexcept {
+    const u32 v = as<u32>(p[0]) | (as<u32>(p[1]) << 8u) | (as<u32>(p[2]) << 16u);
+    return as<usize>((v * 0x1E35A7BDu) >> 17u);
+}
 
-    ArenaTemp scratch = get_scratch(scratch_fallback);
-    usize* head = scratch.arena().alloc_array<usize>(kHashSize);
-    usize* prev = scratch.arena().alloc_array<usize>(kWindowSize);
-    Token* tokens = scratch.arena().alloc_array<Token>(block_len);
-    mem_set(head, 0xFF, kHashSize * sizeof(usize));
-    mem_set(prev, 0xFF, kWindowSize * sizeof(usize));
+// Persistent L1/L2-friendly u16 LZ77 hash & chain state shared across multi-block deflate_into() calls.
+struct DeflateHashState {
+    static constexpr usize kFastHashBits = 14u;
+    static constexpr usize kFastHashSize = usize{1u} << kFastHashBits; // 16384 x u16 = 32 KiB (L1d!)
+    static constexpr usize kChainHashBits = 15u;
+    static constexpr usize kChainHashSize = usize{1u} << kChainHashBits; // 32768 x u16 = 64 KiB
+    static constexpr usize kWindowSize = 32768u;
+    static constexpr u16 kSlideStep = 32767u;
 
-    auto hash3 = [](const u8* p) noexcept -> usize {
-        return ((as<usize>(p[0]) << 10u) ^ (as<usize>(p[1]) << 5u) ^ as<usize>(p[2])) &
-               (kHashSize - 1u);
-    };
+    u16* head = nullptr;
+    u16* prev = nullptr;
+    Token* tokens = nullptr;
+    usize head_size = 0u;
+    usize window_base = 0u;
 
-    // Prime hash table with prior sliding window history
-    const usize hist_begin = (block_start > kWindowSize) ? (block_start - kWindowSize) : 0u;
-    for (usize p = hist_begin; p < block_start; ++p) {
-        if (p + kMinMatch <= total_end) {
-            const usize h = hash3(data + p);
-            prev[p & (kWindowSize - 1u)] = head[h];
-            head[h] = p;
-        }
-    }
-
-    const i32 max_chain = (level <= 2) ? 4 : ((level <= 4) ? 12 : ((level <= 6) ? 32 : ((level <= 8) ? 96 : 256)));
-    const usize nice_len = (level <= 3) ? 16u : ((level <= 6) ? 64u : ((level <= 8) ? 128u : 258u));
-    const bool use_lazy = (level >= 4);
-    const usize max_lazy = (level <= 6) ? 16u : ((level <= 8) ? 64u : 258u);
-
-    auto find_match = [&](usize pos, usize& out_len, usize& out_dist) noexcept {
-        out_len = 0u;
-        out_dist = 0u;
-        if (pos + kMinMatch > total_end) return;
-
-        const usize h = hash3(data + pos);
-        usize match_pos = head[h];
-        prev[pos & (kWindowSize - 1u)] = match_pos;
-        head[h] = pos;
-
-        i32 chain_limit = max_chain;
-        const usize max_len_possible = keel::min<usize>(total_end - pos, kMaxMatch);
-        while (match_pos != kInvalidIndex && (pos - match_pos) <= kWindowSize && chain_limit-- > 0) {
-            const usize cur_dist = pos - match_pos;
-            if (data[pos + out_len] == data[match_pos + out_len] && data[pos] == data[match_pos]) {
-                usize mlen = 0u;
-                while (mlen < max_len_possible && data[pos + mlen] == data[match_pos + mlen]) {
-                    ++mlen;
-                }
-                if (mlen > out_len) {
-                    out_len = mlen;
-                    out_dist = cur_dist;
-                    if (out_len >= nice_len || out_len >= max_len_possible) break;
-                }
-            }
-            match_pos = prev[match_pos & (kWindowSize - 1u)];
-        }
-    };
-
-    u32 lit_freqs[286] = {};
-    u32 dist_freqs[30] = {};
-    usize num_tokens = 0u;
-
-    usize pos = block_start;
-    while (pos < total_end) {
-        usize best_len = 0u;
-        usize best_dist = 0u;
-        find_match(pos, best_len, best_dist);
-
-        // Lazy matching: check if pos+1 yields a strictly better match
-        if (use_lazy && best_len >= kMinMatch && best_len < max_lazy && pos + 1u < total_end) {
-            usize next_len = 0u;
-            usize next_dist = 0u;
-            find_match(pos + 1u, next_len, next_dist);
-            if (next_len > best_len + 1u || (level >= 7 && next_len > best_len)) {
-                // Emit literal at pos, adopt next match
-                const u8 lit = data[pos];
-                tokens[num_tokens++] = {as<u16>(lit), 0u};
-                ++lit_freqs[lit];
-                ++pos;
-                best_len = next_len;
-                best_dist = next_dist;
-            } else {
-                // We already inserted pos+1 into hash; advance past match carefully below
-                const i32 lidx = as<i32>(kLenDistLut.len_idx[best_len]);
-                const i32 didx = find_dist_idx(best_dist);
-                tokens[num_tokens++] = {as<u16>(best_len), as<u16>(best_dist)};
-                ++lit_freqs[257 + lidx];
-                ++dist_freqs[didx];
-                for (usize k = 2u; k < best_len; ++k) {
-                    if (pos + k + kMinMatch <= total_end) {
-                        const usize h = hash3(data + pos + k);
-                        prev[(pos + k) & (kWindowSize - 1u)] = head[h];
-                        head[h] = pos + k;
-                    }
-                }
-                pos += best_len;
-                continue;
-            }
-        }
-
-        if (best_len >= kMinMatch) {
-            const i32 lidx = as<i32>(kLenDistLut.len_idx[best_len]);
-            const i32 didx = find_dist_idx(best_dist);
-            tokens[num_tokens++] = {as<u16>(best_len), as<u16>(best_dist)};
-            ++lit_freqs[257 + lidx];
-            ++dist_freqs[didx];
-            for (usize k = 1u; k < best_len; ++k) {
-                if (pos + k + kMinMatch <= total_end) {
-                    const usize h = hash3(data + pos + k);
-                    prev[(pos + k) & (kWindowSize - 1u)] = head[h];
-                    head[h] = pos + k;
-                }
-            }
-            pos += best_len;
+    void init(Arena& arena, i32 level, usize max_block_tokens) {
+        if (level <= 2) {
+            head_size = kFastHashSize;
+            head = arena.alloc_array<u16>(head_size);
+            mem_zero(head, head_size * sizeof(u16));
+            prev = nullptr;
         } else {
-            const u8 lit = data[pos++];
-            tokens[num_tokens++] = {as<u16>(lit), 0u};
-            ++lit_freqs[lit];
+            head_size = kChainHashSize;
+            head = arena.alloc_array<u16>(head_size);
+            prev = arena.alloc_array<u16>(kWindowSize);
+            mem_zero(head, head_size * sizeof(u16));
+            mem_zero(prev, kWindowSize * sizeof(u16));
+        }
+        tokens = arena.alloc_array<Token>(max_block_tokens);
+        window_base = 0u;
+    }
+
+    inline void maybe_slide(usize pos) noexcept {
+        while (pos - window_base >= 65535u) [[unlikely]] {
+            detail::slide_hash_u16_simd(head, head_size, kSlideStep);
+            if (prev != nullptr) {
+                detail::slide_hash_u16_simd(prev, kWindowSize, kSlideStep);
+            }
+            window_base += as<usize>(kSlideStep);
         }
     }
+};
+
+void emit_deflate_block_from_tokens(BitWriter& bw,
+                                    const u8* raw_block_ptr,
+                                    usize block_len,
+                                    const Token* tokens,
+                                    usize num_tokens,
+                                    u32 (&lit_freqs)[286],
+                                    const u32 (&dist_freqs)[30],
+                                    bool is_final) {
     ++lit_freqs[256]; // EOB
 
-    // Build optimal dynamic Huffman tables
     u8 lit_lens[286] = {};
     u8 dist_lens[30] = {};
     build_huffman_lengths(lit_freqs, 286, 15, lit_lens);
     build_huffman_lengths(dist_freqs, 30, 15, dist_lens);
 
-    // Ensure at least 1 distance code length entry for valid hdist >= 1
     i32 hlit = 286;
     while (hlit > 257 && lit_lens[hlit - 1] == 0u) --hlit;
     i32 hdist = 30;
@@ -1073,34 +1384,36 @@ void deflate_block(BitWriter& bw, const u8* data, usize block_start, usize block
     i32 hclen = 19;
     while (hclen > 4 && cl_lens[kCodeLengthOrder[hclen - 1]] == 0u) --hclen;
 
-    // Exact bit cost comparison: Dynamic vs Fixed vs Stored
-    u64 dyn_bits = 3u + 5u + 5u + 4u + as<u64>(hclen) * 3u;
+    u64 dyn_hdr_bits = 3u + 5u + 5u + 4u + as<u64>(hclen) * 3u;
     for (i32 i = 0; i < rle_cnt; ++i) {
-        dyn_bits += as<u64>(cl_lens[rle[i].sym]) + as<u64>(rle[i].extra_bits);
+        dyn_hdr_bits += as<u64>(cl_lens[rle[i].sym]) + as<u64>(rle[i].extra_bits);
     }
-    u64 fix_bits = 3u;
+    u64 dyn_payload_bits = 0u;
+    u64 fix_payload_bits = 0u;
 
     for (i32 i = 0; i < 286; ++i) {
         if (lit_freqs[i] > 0u) {
             const u64 extra = (i >= 257) ? as<u64>(kExtraLengthBits[i - 257]) : 0u;
-            dyn_bits += as<u64>(lit_freqs[i]) * (as<u64>(lit_lens[i]) + extra);
-            fix_bits += as<u64>(lit_freqs[i]) * (as<u64>(kFixedLitTable.codes[i].len) + extra);
+            dyn_payload_bits += as<u64>(lit_freqs[i]) * (as<u64>(lit_lens[i]) + extra);
+            fix_payload_bits += as<u64>(lit_freqs[i]) * (as<u64>(kFixedLitTable.codes[i].len) + extra);
         }
     }
     for (i32 i = 0; i < 30; ++i) {
         if (dist_freqs[i] > 0u) {
             const u64 extra = as<u64>(kExtraDistBits[i]);
-            dyn_bits += as<u64>(dist_freqs[i]) * (as<u64>(dist_lens[i]) + extra);
-            fix_bits += as<u64>(dist_freqs[i]) * (5u + extra);
+            dyn_payload_bits += as<u64>(dist_freqs[i]) * (as<u64>(dist_lens[i]) + extra);
+            fix_payload_bits += as<u64>(dist_freqs[i]) * (5u + extra);
         }
     }
 
+    const u64 dyn_bits = dyn_hdr_bits + dyn_payload_bits;
+    const u64 fix_bits = 3u + fix_payload_bits;
     const usize num_stored_chunks = (block_len + 65534u) / 65535u;
     const u64 pad_bits = as<u64>((8 - ((bw.pending_bits() + 3) & 7)) & 7);
     const u64 stored_bits = pad_bits + as<u64>(num_stored_chunks) * 40u + as<u64>(block_len) * 8u;
 
     if (stored_bits <= fix_bits && stored_bits <= dyn_bits) {
-        write_stored_blocks(bw, data + block_start, block_len, is_final);
+        write_stored_blocks(bw, raw_block_ptr, block_len, is_final);
         return;
     }
 
@@ -1112,70 +1425,307 @@ void deflate_block(BitWriter& bw, const u8* data, usize block_start, usize block
         build_canonical_codes(lit_lens, hlit, lit_codes);
         build_canonical_codes(dist_lens, hdist, dist_codes);
 
-        bw.write_bits(is_final ? 1u : 0u, 1);
-        bw.write_bits(2u, 2); // BTYPE = 10 (Dynamic Huffman)
-        bw.write_bits(as<u32>(hlit - 257), 5);
-        bw.write_bits(as<u32>(hdist - 1), 5);
-        bw.write_bits(as<u32>(hclen - 4), 4);
+        const u32 hdr17 = (is_final ? 1u : 0u) |
+                          (2u << 1u) |
+                          (as<u32>(hlit - 257) << 3u) |
+                          (as<u32>(hdist - 1) << 8u) |
+                          (as<u32>(hclen - 4) << 13u);
+        bw.write_bits(hdr17, 17);
+
         for (i32 i = 0; i < hclen; ++i) {
             bw.write_bits(cl_lens[kCodeLengthOrder[i]], 3);
         }
         for (i32 i = 0; i < rle_cnt; ++i) {
             const HuffCode cc = cl_codes[rle[i].sym];
-            bw.write_bits(cc.bits, cc.len);
-            if (rle[i].extra_bits > 0u) {
-                bw.write_bits(rle[i].extra, as<i32>(rle[i].extra_bits));
-            }
+            const u32 word = as<u32>(cc.bits) | (as<u32>(rle[i].extra) << as<u32>(cc.len));
+            bw.write_bits(word, as<i32>(cc.len) + as<i32>(rle[i].extra_bits));
         }
-        for (usize t = 0u; t < num_tokens; ++t) {
-            const Token tok = tokens[t];
-            if (tok.dist == 0u) {
-                const HuffCode lc = lit_codes[tok.lit_or_len];
-                bw.write_bits(lc.bits, lc.len);
-            } else {
-                const i32 lidx = as<i32>(kLenDistLut.len_idx[tok.lit_or_len]);
-                const HuffCode lc = lit_codes[257 + lidx];
-                bw.write_bits(lc.bits, lc.len);
-                const i32 el = kExtraLengthBits[lidx];
-                if (el > 0) bw.write_bits(as<u32>(tok.lit_or_len - as<u16>(kLengthBase[lidx])), el);
 
-                const i32 didx = find_dist_idx(tok.dist);
-                const HuffCode dc = dist_codes[didx];
-                bw.write_bits(dc.bits, dc.len);
-                const i32 ed = kExtraDistBits[didx];
-                if (ed > 0) bw.write_bits(as<u32>(tok.dist - as<u16>(kDistBase[didx])), ed);
-            }
-        }
-        const HuffCode eob = lit_codes[256];
-        bw.write_bits(eob.bits, eob.len);
+        bw.emit_tokens_fast(
+            tokens, num_tokens, lit_codes,
+            [&](i32 didx) noexcept -> HuffCode { return dist_codes[didx]; },
+            dyn_payload_bits,
+            kLenDistLut.len_idx,
+            kLenDistLut.dist_small);
     } else {
-        bw.write_bits(is_final ? 1u : 0u, 1);
-        bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
-        for (usize t = 0u; t < num_tokens; ++t) {
-            const Token tok = tokens[t];
-            if (tok.dist == 0u) {
-                const HuffCode lc = kFixedLitTable.codes[tok.lit_or_len];
-                bw.write_bits(lc.bits, lc.len);
-            } else {
-                const i32 lidx = as<i32>(kLenDistLut.len_idx[tok.lit_or_len]);
-                const HuffCode lc = kFixedLitTable.codes[257 + lidx];
-                bw.write_bits(lc.bits, lc.len);
-                const i32 el = kExtraLengthBits[lidx];
-                if (el > 0) bw.write_bits(as<u32>(tok.lit_or_len - as<u16>(kLengthBase[lidx])), el);
+        bw.write_bits((is_final ? 1u : 0u) | (1u << 1u), 3); // BTYPE = 01
+        bw.emit_tokens_fast(
+            tokens, num_tokens, kFixedLitTable.codes,
+            [&](i32 didx) noexcept -> HuffCode { return {kFixedLitTable.dist_codes[didx], 5u}; },
+            fix_payload_bits,
+            kLenDistLut.len_idx,
+            kLenDistLut.dist_small);
+    }
+}
 
-                const i32 didx = find_dist_idx(tok.dist);
-                bw.write_bits(kFixedLitTable.dist_codes[didx], 5);
-                const i32 ed = kExtraDistBits[didx];
-                if (ed > 0) bw.write_bits(as<u32>(tok.dist - as<u16>(kDistBase[didx])), ed);
+// Fast L1..L2 single-table greedy Deflate block compressor (32 KiB L1d hash table + 64-bit match extension).
+void deflate_block_fast_l1(BitWriter& bw, DeflateHashState& hs,
+                           const u8* data, usize block_start, usize block_len, bool is_final) {
+    constexpr usize kWindowSize = 32768u;
+    constexpr usize kMaxMatch = 258u;
+    const usize total_end = block_start + block_len;
+
+    u32 lit_freqs[286] = {};
+    u32 dist_freqs[30] = {};
+    Token* const tokens = hs.tokens;
+    u16* const head = hs.head;
+    usize num_tokens = 0u;
+
+    usize pos = block_start;
+    const usize safe_end = (total_end >= 8u) ? (total_end - 8u) : 0u;
+    u32 miss_cnt = 1u << 5u;
+
+    while (pos < safe_end) {
+        hs.maybe_slide(pos);
+        const u32 cur4 = read_le32(data + pos);
+        const usize h = deflate_hash4(cur4, DeflateHashState::kFastHashBits);
+        const u16 ref_rel = head[h];
+        head[h] = as<u16>(pos - hs.window_base + 1u);
+
+        if (ref_rel != 0u) {
+            const usize match_pos = hs.window_base + as<usize>(ref_rel - 1u);
+            const usize dist = pos - match_pos;
+            if (dist <= kWindowSize && read_le32(data + match_pos) == cur4) {
+                miss_cnt = 1u << 5u;
+                const usize max_ml = keel::min<usize>(total_end - pos, kMaxMatch);
+                const usize mlen = detail::extend_match_fast(data + pos, data + match_pos, 4u, max_ml);
+
+                const i32 lidx = as<i32>(kLenDistLut.len_idx[mlen]);
+                const i32 didx = find_dist_idx(dist);
+                tokens[num_tokens++] = {as<u16>(mlen), as<u16>(dist)};
+                ++lit_freqs[257 + lidx];
+                ++dist_freqs[didx];
+
+                pos += mlen;
+                if (pos < safe_end) {
+                    hs.maybe_slide(pos - 1u);
+                    const usize h_end = deflate_hash4(read_le32(data + pos - 2u), DeflateHashState::kFastHashBits);
+                    head[h_end] = as<u16>((pos - 2u) - hs.window_base + 1u);
+                }
+                continue;
             }
         }
-        const HuffCode eob = kFixedLitTable.codes[256];
-        bw.write_bits(eob.bits, eob.len);
+
+        // Step acceleration on incompressible stretches
+        const usize step = 1u + as<usize>(miss_cnt >> 5u);
+        ++miss_cnt;
+        const usize lit_end = keel::min<usize>(pos + step, safe_end);
+        while (pos < lit_end) {
+            const u8 lit = data[pos++];
+            tokens[num_tokens++] = {as<u16>(lit), 0u};
+            ++lit_freqs[lit];
+        }
+    }
+
+    while (pos < total_end) {
+        const u8 lit = data[pos++];
+        tokens[num_tokens++] = {as<u16>(lit), 0u};
+        ++lit_freqs[lit];
+    }
+
+    emit_deflate_block_from_tokens(bw, data + block_start, block_len, tokens, num_tokens,
+                                   lit_freqs, dist_freqs, is_final);
+}
+
+// Chained / lazy Deflate block compressor for levels 3..9 using persistent u16 window tables.
+void deflate_block_chained(BitWriter& bw, DeflateHashState& hs,
+                           const u8* data, usize block_start, usize block_len,
+                           i32 level, bool is_final) {
+    constexpr usize kWindowSize = 32768u;
+    constexpr usize kWindowMask = kWindowSize - 1u;
+    constexpr usize kMinMatch = 3u;
+    constexpr usize kMaxMatch = 258u;
+    const usize total_end = block_start + block_len;
+
+    const i32 max_chain = (level <= 3) ? 6 : ((level <= 4) ? 12 : ((level <= 6) ? 32 : ((level <= 8) ? 96 : 256)));
+    const usize nice_len = (level <= 3) ? 24u : ((level <= 6) ? 64u : ((level <= 8) ? 128u : 258u));
+    const bool use_lazy = (level >= 4);
+    const usize max_lazy = (level <= 6) ? 16u : ((level <= 8) ? 64u : 258u);
+    const usize max_insert_len = (level <= 5) ? 16u : ((level <= 6) ? 32u : 258u);
+    const bool use_hash4 = (level <= 5);
+
+    u16* const head = hs.head;
+    u16* const prev = hs.prev;
+    Token* const tokens = hs.tokens;
+
+    auto hash_at = [&](const u8* p) noexcept -> usize {
+        return use_hash4
+            ? deflate_hash4(read_le32(p), DeflateHashState::kChainHashBits)
+            : deflate_hash3(p);
+    };
+
+    const usize min_match_len = use_hash4 ? 4u : kMinMatch;
+
+    auto insert_pos = [&](usize p) noexcept {
+        if (p + min_match_len <= total_end) {
+            hs.maybe_slide(p);
+            const usize h = hash_at(data + p);
+            const u16 rel = as<u16>(p - hs.window_base + 1u);
+            prev[p & kWindowMask] = head[h];
+            head[h] = rel;
+        }
+    };
+
+    auto find_match = [&](usize pos, usize prev_len, usize& out_len, usize& out_dist) noexcept {
+        out_len = 0u;
+        out_dist = 0u;
+        if (pos + min_match_len > total_end) return;
+
+        hs.maybe_slide(pos);
+        const usize h = hash_at(data + pos);
+        u16 match_rel = head[h];
+        prev[pos & kWindowMask] = match_rel;
+        head[h] = as<u16>(pos - hs.window_base + 1u);
+
+        i32 chain_limit = max_chain;
+        if (prev_len >= (nice_len >> 2u)) {
+            chain_limit >>= 2; // zlib "good_length" heuristic: quarter chain search when we already have a good match!
+        }
+
+        const usize max_len_possible = keel::min<usize>(total_end - pos, kMaxMatch);
+        if (prev_len >= max_len_possible) return;
+        const u32 pos_first4 = (max_len_possible >= 4u) ? read_le32(data + pos) : 0u;
+        usize best = prev_len;
+
+        while (match_rel != 0u && chain_limit-- > 0) {
+            const usize match_pos = hs.window_base + as<usize>(match_rel - 1u);
+            const usize cur_dist = pos - match_pos;
+            if (cur_dist > kWindowSize) break;
+
+            bool cand_ok = false;
+            usize start_cmp = 0u;
+            if (best >= 4u && max_len_possible >= 4u) {
+                // Compare both first 4 bytes and trailing 4 bytes of current `best` in 2 unaligned u32 loads!
+                cand_ok = (read_le32(data + match_pos + best - 3u) == read_le32(data + pos + best - 3u)) &&
+                          (read_le32(data + match_pos) == pos_first4);
+                start_cmp = 4u;
+            } else if (use_hash4 && max_len_possible >= 4u) {
+                cand_ok = (read_le32(data + match_pos) == pos_first4);
+                start_cmp = 4u;
+            } else {
+                cand_ok = (data[match_pos + best] == data[pos + best] && data[match_pos] == data[pos]);
+                start_cmp = 1u;
+            }
+
+            if (cand_ok) {
+                const usize mlen = detail::extend_match_fast(data + pos, data + match_pos, start_cmp, max_len_possible);
+                if (mlen > best && mlen >= min_match_len) {
+                    best = mlen;
+                    out_len = mlen;
+                    out_dist = cur_dist;
+                    if (best >= nice_len || best >= max_len_possible) break;
+                }
+            }
+            match_rel = prev[match_pos & kWindowMask];
+        }
+    };
+
+    u32 lit_freqs[286] = {};
+    u32 dist_freqs[30] = {};
+    usize num_tokens = 0u;
+
+    usize pos = block_start;
+    while (pos < total_end) {
+        usize best_len = 0u;
+        usize best_dist = 0u;
+        find_match(pos, 0u, best_len, best_dist);
+
+        if (use_lazy && best_len >= min_match_len && best_len < max_lazy && pos + 1u < total_end) {
+            usize next_len = 0u;
+            usize next_dist = 0u;
+            find_match(pos + 1u, best_len, next_len, next_dist);
+            if (next_len > best_len) {
+                const u8 lit = data[pos];
+                tokens[num_tokens++] = {as<u16>(lit), 0u};
+                ++lit_freqs[lit];
+                ++pos;
+                best_len = next_len;
+                best_dist = next_dist;
+            } else {
+                const i32 lidx = as<i32>(kLenDistLut.len_idx[best_len]);
+                const i32 didx = find_dist_idx(best_dist);
+                tokens[num_tokens++] = {as<u16>(best_len), as<u16>(best_dist)};
+                ++lit_freqs[257 + lidx];
+                ++dist_freqs[didx];
+                if (best_len <= max_insert_len) {
+                    for (usize k = 2u; k < best_len; ++k) insert_pos(pos + k);
+                } else {
+                    insert_pos(pos + best_len - 1u);
+                }
+                pos += best_len;
+                continue;
+            }
+        }
+
+        if (best_len >= min_match_len) {
+            const i32 lidx = as<i32>(kLenDistLut.len_idx[best_len]);
+            const i32 didx = find_dist_idx(best_dist);
+            tokens[num_tokens++] = {as<u16>(best_len), as<u16>(best_dist)};
+            ++lit_freqs[257 + lidx];
+            ++dist_freqs[didx];
+            if (best_len <= max_insert_len) {
+                for (usize k = 1u; k < best_len; ++k) insert_pos(pos + k);
+            } else {
+                insert_pos(pos + best_len - 1u);
+            }
+            pos += best_len;
+        } else {
+            const u8 lit = data[pos++];
+            tokens[num_tokens++] = {as<u16>(lit), 0u};
+            ++lit_freqs[lit];
+        }
+    }
+
+    emit_deflate_block_from_tokens(bw, data + block_start, block_len, tokens, num_tokens,
+                                   lit_freqs, dist_freqs, is_final);
+}
+
+// Standalone block helper used by streaming DeflateStream (with up to 32 KiB prior history).
+void deflate_block(BitWriter& bw, const u8* data, usize block_start, usize block_len,
+                   i32 level, bool is_final, Allocator* scratch_fallback) {
+    if (level <= 0 || block_len == 0u) {
+        write_stored_blocks(bw, data + block_start, block_len, is_final);
+        return;
+    }
+
+    ArenaTemp scratch = get_scratch(scratch_fallback);
+    DeflateHashState hs{};
+    hs.init(scratch.arena(), level, block_len);
+
+    constexpr usize kWindowSize = 32768u;
+    const usize hist_begin = (block_start > kWindowSize) ? (block_start - kWindowSize) : 0u;
+    hs.window_base = hist_begin;
+    const usize total_end = block_start + block_len;
+
+    if (level <= 2) {
+        for (usize p = hist_begin; p < block_start; ++p) {
+            if (p + 4u <= total_end) {
+                hs.maybe_slide(p);
+                const usize h = deflate_hash4(read_le32(data + p), DeflateHashState::kFastHashBits);
+                hs.head[h] = as<u16>(p - hs.window_base + 1u);
+            }
+        }
+        deflate_block_fast_l1(bw, hs, data, block_start, block_len, is_final);
+    } else {
+        const bool use_hash4 = (level <= 5);
+        const usize min_m = use_hash4 ? 4u : 3u;
+        for (usize p = hist_begin; p < block_start; ++p) {
+            if (p + min_m <= total_end) {
+                hs.maybe_slide(p);
+                const usize h = use_hash4
+                    ? deflate_hash4(read_le32(data + p), DeflateHashState::kChainHashBits)
+                    : deflate_hash3(data + p);
+                const u16 rel = as<u16>(p - hs.window_base + 1u);
+                hs.prev[p & (kWindowSize - 1u)] = hs.head[h];
+                hs.head[h] = rel;
+            }
+        }
+        deflate_block_chained(bw, hs, data, block_start, block_len, level, is_final);
     }
 }
 
 void deflate_into(Array<u8>& out, ArrayRef<u8> src, i32 level) {
-    u32 bit_buf = 0u;
+    u64 bit_buf = 0u;
     i32 bit_count = 0;
     BitWriter bw(out, bit_buf, bit_count);
 
@@ -1186,11 +1736,20 @@ void deflate_into(Array<u8>& out, ArrayRef<u8> src, i32 level) {
     }
 
     constexpr usize kBlockBytes = 65536u;
+    const usize max_blk = keel::min<usize>(src.size(), kBlockBytes);
+    ArenaTemp scratch = get_scratch(out.allocator());
+    DeflateHashState hs{};
+    hs.init(scratch.arena(), level, max_blk);
+
     usize pos = 0u;
     while (pos < src.size()) {
         const usize chunk = keel::min<usize>(src.size() - pos, kBlockBytes);
         const bool is_final = (pos + chunk >= src.size());
-        deflate_block(bw, src.data(), pos, chunk, level, is_final, out.allocator());
+        if (level <= 2) {
+            deflate_block_fast_l1(bw, hs, src.data(), pos, chunk, is_final);
+        } else {
+            deflate_block_chained(bw, hs, src.data(), pos, chunk, level, is_final);
+        }
         pos += chunk;
     }
     bw.align_to_byte();
@@ -1219,6 +1778,26 @@ void write_gzip_minimal_header(Array<u8>& out, i32 level) {
 
 } // namespace
 
+namespace detail {
+
+ErrorCode inflate_raw_into_fast(ByteRef src, u8* dst, usize dst_cap,
+                                usize* out_written, usize* out_consumed,
+                                Allocator* scratch_alloc) noexcept {
+    u8* buf_ptr = dst;
+    usize cap = dst_cap;
+    usize wp = 0u;
+    const ErrorCode ec = inflate_raw_core(src, buf_ptr, cap, nullptr, 0u, wp, out_consumed, scratch_alloc);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        return ec;
+    }
+    if (out_written) {
+        *out_written = wp;
+    }
+    return ErrorCode::Ok;
+}
+
+} // namespace detail
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -1233,23 +1812,17 @@ Result<InflateResult> inflate_raw_ex(ByteRef src, const InflateOptions& opts, Al
 }
 
 Result<usize> inflate_raw_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
-    ArenaTemp scratch = get_scratch(scratch_alloc);
-    InflateOptions opts{};
-    opts.expected_size_hint = dst.size();
-    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    KEEL_TRY_ASSIGN(Array<u8> dec, inflate_raw_impl(src, opts, scratch.allocator(), nullptr));
-    if (dec.size() > dst.size()) [[unlikely]] {
-        return ErrorCode::OutOfRange;
+    usize written = 0u;
+    const ErrorCode ec = detail::inflate_raw_into_fast(src, dst.data(), dst.size(), &written, nullptr, scratch_alloc);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        return ec;
     }
-    if (!dec.empty()) {
-        mem_copy(dst.data(), dec.data(), dec.size());
-    }
-    return dec.size();
+    return written;
 }
 
 Array<u8> deflate_raw(ByteRef src, i32 level, Allocator* alloc) {
     Array<u8> out(alloc);
-    out.reserve((src.size() / 2u) + 32u);
+    out.reserve((src.size() / 2u) + 64u);
     deflate_into(out, src, level);
     return out;
 }
@@ -1291,8 +1864,7 @@ Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts, Alloc
     if (adler_pos + 4u > src.size()) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
-    const u32 expected_adler = (as<u32>(src[adler_pos]) << 24u) | (as<u32>(src[adler_pos + 1u]) << 16u) |
-                               (as<u32>(src[adler_pos + 2u]) << 8u) | as<u32>(src[adler_pos + 3u]);
+    const u32 expected_adler = read_be32(src.data() + adler_pos);
     const u32 actual_adler = adler32(uncompressed);
     if (expected_adler != actual_adler) [[unlikely]] {
         return ErrorCode::InvalidData;
@@ -1302,18 +1874,46 @@ Result<Array<u8>> zlib_decompress(ByteRef src, const InflateOptions& opts, Alloc
 }
 
 Result<usize> zlib_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
-    ArenaTemp scratch = get_scratch(scratch_alloc);
-    InflateOptions opts{};
-    opts.expected_size_hint = dst.size();
-    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    KEEL_TRY_ASSIGN(Array<u8> dec, zlib_decompress(src, opts, scratch.allocator()));
-    if (dec.size() > dst.size()) [[unlikely]] {
-        return ErrorCode::OutOfRange;
+    if (src.size() < 6u) [[unlikely]] {
+        return ErrorCode::EndOfFile;
     }
-    if (!dec.empty()) {
-        mem_copy(dst.data(), dec.data(), dec.size());
+
+    const u8 cmf = src[0];
+    const u8 flg = src[1];
+    if (((as<u32>(cmf) << 8u) + as<u32>(flg)) % 31u != 0u) [[unlikely]] {
+        return ErrorCode::InvalidData;
     }
-    return dec.size();
+    if ((cmf & 0x0Fu) != 8u || (cmf >> 4u) > 7u) [[unlikely]] {
+        return ErrorCode::NotSupported;
+    }
+    if ((flg & 0x20u) != 0u) [[unlikely]] {
+        return ErrorCode::NotSupported;
+    }
+
+    usize written = 0u;
+    usize consumed_deflate = 0u;
+    const ErrorCode ec = detail::inflate_raw_into_fast(
+        src.slice(2u, src.size() - 6u),
+        dst.data(),
+        dst.size(),
+        &written,
+        &consumed_deflate,
+        scratch_alloc);
+    if (ec != ErrorCode::Ok) [[unlikely]] {
+        return ec;
+    }
+
+    const usize adler_pos = 2u + consumed_deflate;
+    if (adler_pos + 4u > src.size()) [[unlikely]] {
+        return ErrorCode::EndOfFile;
+    }
+    const u32 expected_adler = read_be32(src.data() + adler_pos);
+    const u32 actual_adler = adler32(ByteRef(dst.data(), written));
+    if (expected_adler != actual_adler) [[unlikely]] {
+        return ErrorCode::InvalidData;
+    }
+
+    return written;
 }
 
 Array<u8> zlib_compress(ByteRef src, i32 level, Allocator* alloc) {
@@ -1323,10 +1923,9 @@ Array<u8> zlib_compress(ByteRef src, i32 level, Allocator* alloc) {
     deflate_into(out, src, level);
 
     const u32 adler = adler32(src);
-    out.push_back(as<u8>((adler >> 24u) & 0xFFu));
-    out.push_back(as<u8>((adler >> 16u) & 0xFFu));
-    out.push_back(as<u8>((adler >> 8u) & 0xFFu));
-    out.push_back(as<u8>(adler & 0xFFu));
+    u8 tr[4];
+    write_be32(tr, adler);
+    out.append(ByteRef(tr, 4u));
     return out;
 }
 

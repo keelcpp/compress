@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_compress VERSION 1.0.0 LANGUAGES CXX)
+project(keel_compress VERSION 1.1.0 LANGUAGES CXX)
 
+option(KEEL_COMPRESS_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_compress" ON)
 option(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI "Compile keel_compress without C++ exceptions and RTTI" OFF)
 option(KEEL_COMPRESS_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in keel_compress" ${PROJECT_IS_TOP_LEVEL})
 option(KEEL_COMPRESS_BUILD_TESTS "Build keel_compress unit tests and header purity checks" ${PROJECT_IS_TOP_LEVEL})
+option(KEEL_COMPRESS_BUILD_BENCHMARKS "Build keel_compress benchmarks against system libraries" ${PROJECT_IS_TOP_LEVEL})
 
 if(NOT TARGET keel::keel)
     find_package(keel QUIET CONFIG)
@@ -19,21 +21,75 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        befcdeb5e42861791535c3a22948cf14f3b50241
+        GIT_TAG        66383c8534eedeca2f82d1bf4d12b3b0bbcc12b1
     )
     FetchContent_MakeAvailable(keel)
 endif()
 
-add_library(keel_compress STATIC
+if(KEEL_COMPRESS_WITH_HIGHWAY)
+    if(NOT TARGET hwy)
+        find_package(hwy QUIET CONFIG)
+        if(TARGET hwy::hwy AND NOT TARGET hwy)
+            add_library(hwy ALIAS hwy::hwy)
+        endif()
+    endif()
+    if(NOT TARGET hwy)
+        include(FetchContent)
+        if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_HIGHWAY)
+            foreach(_hwy_cand
+                "${CMAKE_CURRENT_SOURCE_DIR}/../image/build/_deps/highway-src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../fft/build/_deps/highway-src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../linalg/build/_deps/highway-src"
+            )
+                if(EXISTS "${_hwy_cand}/CMakeLists.txt")
+                    set(FETCHCONTENT_SOURCE_DIR_HIGHWAY "${_hwy_cand}" CACHE PATH "Local Highway checkout")
+                    break()
+                endif()
+            endforeach()
+        endif()
+        set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+        set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(_keel_compress_saved_warn_deprecated "${CMAKE_WARN_DEPRECATED}")
+        set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            highway
+            GIT_REPOSITORY https://github.com/google/highway.git
+            GIT_TAG        1.2.0
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(highway)
+        if(DEFINED _keel_compress_saved_warn_deprecated AND NOT "${_keel_compress_saved_warn_deprecated}" STREQUAL "")
+            set(CMAKE_WARN_DEPRECATED "${_keel_compress_saved_warn_deprecated}" CACHE BOOL "" FORCE)
+        endif()
+    endif()
+endif()
+
+set(KEEL_COMPRESS_SOURCES
     src/checksum.cpp
     src/deflate.cpp
     src/gzip.cpp
     src/lz4.cpp
     src/zip.cpp
 )
+if(KEEL_COMPRESS_WITH_HIGHWAY)
+    list(APPEND KEEL_COMPRESS_SOURCES src/compress_highway.cpp)
+endif()
+
+add_library(keel_compress STATIC ${KEEL_COMPRESS_SOURCES})
 add_library(keel::compress ALIAS keel_compress)
 
 target_link_libraries(keel_compress PUBLIC keel::keel)
+if(KEEL_COMPRESS_WITH_HIGHWAY)
+    target_link_libraries(keel_compress PRIVATE hwy)
+    target_compile_definitions(keel_compress PRIVATE KEEL_COMPRESS_WITH_HIGHWAY=1)
+    get_target_property(_keel_compress_hwy_inc hwy INTERFACE_INCLUDE_DIRECTORIES)
+    if(_keel_compress_hwy_inc)
+        target_include_directories(keel_compress SYSTEM PRIVATE ${_keel_compress_hwy_inc})
+    endif()
+endif()
+
 target_compile_features(keel_compress PUBLIC cxx_std_20)
 set_target_properties(keel_compress PROPERTIES
     CXX_STANDARD 20
@@ -42,12 +98,19 @@ set_target_properties(keel_compress PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
-target_include_directories(keel_compress PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+target_include_directories(keel_compress
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
 if(MSVC)
+    target_compile_options(keel_compress PRIVATE /bigobj)
+    if(KEEL_COMPRESS_WITH_HIGHWAY AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(src/compress_highway.cpp PROPERTIES COMPILE_OPTIONS "/wd4127")
+    endif()
     if(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI)
         string(REGEX REPLACE "/EH[a-z]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
         string(REGEX REPLACE "/GR" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
@@ -73,6 +136,7 @@ keel_enforce_guidelines(keel_compress
     ALLOW_STDEXCEPT OFF
     HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
     SCAN_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    ALLOWED_ANGLE_PREFIXES "hwy/"
     STANDALONE_HEADERS ${KEEL_COMPRESS_BUILD_TESTS}
     TEST_NAME test_guidelines_headers
     WARNINGS ON
@@ -145,5 +209,20 @@ if(KEEL_COMPRESS_BUILD_TESTS)
             "-DSTD_INC_DIRS=${KEEL_STD_INC_JOINED}"
             "-DCMAKE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckHeaderPurity.cmake"
+    )
+endif()
+
+if(KEEL_COMPRESS_BUILD_BENCHMARKS)
+    add_executable(bench_vs_system benchmarks/bench_vs_system.cpp)
+    target_link_libraries(bench_vs_system PRIVATE keel::compress)
+    keel_enforce_guidelines(bench_vs_system
+        SCOPE ALL
+        BAN_STL ON
+        BAN_RAW_INTS ALL
+        BAN_RAW_FLOATS ALL
+        BAN_ARITHMETIC_STATIC_CAST ALL
+        ALLOW_STDEXCEPT OFF
+        WARNINGS ON
+        WARNINGS_AS_ERRORS ${KEEL_COMPRESS_WARNINGS_AS_ERRORS}
     )
 endif()

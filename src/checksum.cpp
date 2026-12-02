@@ -1,5 +1,6 @@
 #include "keel/compress/checksum.h"
 
+#include "compress_simd.h"
 #include "keel/memory.h"
 
 namespace keel::compress {
@@ -159,26 +160,17 @@ constexpr u64 xxh64_merge_round(u64 acc, u64 val) noexcept {
 
 } // namespace
 
-// ---------------------------------------------------------------------------
-// CRC-32 / CRC-32C / Adler-32
-// ---------------------------------------------------------------------------
-u32 crc32_update(u32 crc, ArrayRef<u8> data) noexcept {
+namespace detail {
+
+u32 crc32_scalar_update(u32 crc, ByteRef data) noexcept {
     return crc_slice8_update(kCrc32Table, crc, data);
 }
 
-u32 crc32_combine(u32 crc1, u32 crc2, usize len2) noexcept {
-    return crc_combine_impl(kCrc32Poly, crc1, crc2, len2);
-}
-
-u32 crc32c_update(u32 crc, ArrayRef<u8> data) noexcept {
+u32 crc32c_scalar_update(u32 crc, ByteRef data) noexcept {
     return crc_slice8_update(kCrc32cTable, crc, data);
 }
 
-u32 crc32c_combine(u32 crc1, u32 crc2, usize len2) noexcept {
-    return crc_combine_impl(kCrc32cPoly, crc1, crc2, len2);
-}
-
-u32 adler32_update(u32 adler, ArrayRef<u8> data) noexcept {
+u32 adler32_scalar_update(u32 adler, ByteRef data) noexcept {
     constexpr u32 kBase = 65521u;
     u32 s1 = adler & 0xFFFFu;
     u32 s2 = (adler >> 16u) & 0xFFFFu;
@@ -217,6 +209,37 @@ u32 adler32_update(u32 adler, ArrayRef<u8> data) noexcept {
         s2 %= kBase;
     }
     return (s2 << 16u) | s1;
+}
+
+void slide_hash_u16_scalar(u16* table, usize count, u16 sub_val) noexcept {
+    for (usize i = 0u; i < count; ++i) {
+        table[i] = (table[i] > sub_val) ? as<u16>(table[i] - sub_val) : u16{0u};
+    }
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// CRC-32 / CRC-32C / Adler-32
+// ---------------------------------------------------------------------------
+u32 crc32_update(u32 crc, ArrayRef<u8> data) noexcept {
+    return detail::crc32_simd_update(crc, data);
+}
+
+u32 crc32_combine(u32 crc1, u32 crc2, usize len2) noexcept {
+    return crc_combine_impl(kCrc32Poly, crc1, crc2, len2);
+}
+
+u32 crc32c_update(u32 crc, ArrayRef<u8> data) noexcept {
+    return detail::crc32c_simd_update(crc, data);
+}
+
+u32 crc32c_combine(u32 crc1, u32 crc2, usize len2) noexcept {
+    return crc_combine_impl(kCrc32cPoly, crc1, crc2, len2);
+}
+
+u32 adler32_update(u32 adler, ArrayRef<u8> data) noexcept {
+    return detail::adler32_simd_update(adler, data);
 }
 
 u32 adler32_combine(u32 adler1, u32 adler2, usize len2) noexcept {
@@ -312,9 +335,47 @@ u32 XxHash32::finalize() const noexcept {
 }
 
 u32 XxHash32::hash(ArrayRef<u8> data, u32 seed) noexcept {
-    XxHash32 h(seed);
-    h.update(data);
-    return h.finalize();
+    const u8* p = data.data();
+    const usize len = data.size();
+    u32 h32 = 0u;
+    usize off = 0u;
+
+    if (len >= 16u) {
+        u32 v1 = seed + kXxh32Prime1 + kXxh32Prime2;
+        u32 v2 = seed + kXxh32Prime2;
+        u32 v3 = seed;
+        u32 v4 = seed - kXxh32Prime1;
+        do {
+            v1 = xxh32_round(v1, load_le32(p + off + 0u));
+            v2 = xxh32_round(v2, load_le32(p + off + 4u));
+            v3 = xxh32_round(v3, load_le32(p + off + 8u));
+            v4 = xxh32_round(v4, load_le32(p + off + 12u));
+            off += 16u;
+        } while (off + 16u <= len);
+        h32 = rotl32(v1, 1u) + rotl32(v2, 7u) + rotl32(v3, 12u) + rotl32(v4, 18u);
+    } else {
+        h32 = seed + kXxh32Prime5;
+    }
+
+    h32 += as<u32>(len);
+
+    while (off + 4u <= len) {
+        h32 += load_le32(p + off) * kXxh32Prime3;
+        h32 = rotl32(h32, 17u) * kXxh32Prime4;
+        off += 4u;
+    }
+    while (off < len) {
+        h32 += as<u32>(p[off]) * kXxh32Prime5;
+        h32 = rotl32(h32, 11u) * kXxh32Prime1;
+        ++off;
+    }
+
+    h32 ^= h32 >> 15u;
+    h32 *= kXxh32Prime2;
+    h32 ^= h32 >> 13u;
+    h32 *= kXxh32Prime3;
+    h32 ^= h32 >> 16u;
+    return h32;
 }
 
 // ---------------------------------------------------------------------------
@@ -409,9 +470,58 @@ u64 XxHash64::finalize() const noexcept {
 }
 
 u64 XxHash64::hash(ArrayRef<u8> data, u64 seed) noexcept {
-    XxHash64 h(seed);
-    h.update(data);
-    return h.finalize();
+    const u8* p = data.data();
+    const usize len = data.size();
+    u64 h64 = 0u;
+    usize off = 0u;
+
+    if (len >= 32u) {
+        u64 v1 = seed + kXxh64Prime1 + kXxh64Prime2;
+        u64 v2 = seed + kXxh64Prime2;
+        u64 v3 = seed;
+        u64 v4 = seed - kXxh64Prime1;
+        do {
+            v1 = xxh64_round(v1, load_le64(p + off + 0u));
+            v2 = xxh64_round(v2, load_le64(p + off + 8u));
+            v3 = xxh64_round(v3, load_le64(p + off + 16u));
+            v4 = xxh64_round(v4, load_le64(p + off + 24u));
+            off += 32u;
+        } while (off + 32u <= len);
+
+        h64 = rotl64(v1, 1u) + rotl64(v2, 7u) + rotl64(v3, 12u) + rotl64(v4, 18u);
+        h64 = xxh64_merge_round(h64, v1);
+        h64 = xxh64_merge_round(h64, v2);
+        h64 = xxh64_merge_round(h64, v3);
+        h64 = xxh64_merge_round(h64, v4);
+    } else {
+        h64 = seed + kXxh64Prime5;
+    }
+
+    h64 += as<u64>(len);
+
+    while (off + 8u <= len) {
+        const u64 k1 = xxh64_round(0u, load_le64(p + off));
+        h64 ^= k1;
+        h64 = rotl64(h64, 27u) * kXxh64Prime1 + kXxh64Prime4;
+        off += 8u;
+    }
+    if (off + 4u <= len) {
+        h64 ^= as<u64>(load_le32(p + off)) * kXxh64Prime1;
+        h64 = rotl64(h64, 23u) * kXxh64Prime2 + kXxh64Prime3;
+        off += 4u;
+    }
+    while (off < len) {
+        h64 ^= as<u64>(p[off]) * kXxh64Prime5;
+        h64 = rotl64(h64, 11u) * kXxh64Prime1;
+        ++off;
+    }
+
+    h64 ^= h64 >> 33u;
+    h64 *= kXxh64Prime2;
+    h64 ^= h64 >> 29u;
+    h64 *= kXxh64Prime3;
+    h64 ^= h64 >> 32u;
+    return h64;
 }
 
 } // namespace keel::compress

@@ -110,7 +110,7 @@ private:
     Array<u8> m_window;
     usize m_hist_len = 0u;
     Array<u8> m_out;
-    u32 m_bit_buf = 0u;
+    u64 m_bit_buf = 0u;
     i32 m_bit_count = 0;
     u32 m_adler = 1u;
     u32 m_crc = 0u;

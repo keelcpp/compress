@@ -430,7 +430,12 @@ void test_zip_archive() {
     // Path traversal / Zip Slip safety checks
     TEST_CHECK(is_safe_zip_path("docs/readme.txt"));
     TEST_CHECK(is_safe_zip_path("a/b/c.bin"));
+    TEST_CHECK(is_safe_zip_path("dir/"));
     TEST_CHECK(!is_safe_zip_path(""));
+    TEST_CHECK(!is_safe_zip_path("."));
+    TEST_CHECK(!is_safe_zip_path("./a.txt"));
+    TEST_CHECK(!is_safe_zip_path("a/./b.txt"));
+    TEST_CHECK(!is_safe_zip_path("a//b.txt"));
     TEST_CHECK(!is_safe_zip_path("/etc/passwd"));
     TEST_CHECK(!is_safe_zip_path("\\windows\\system32"));
     TEST_CHECK(!is_safe_zip_path("C:/secret.txt"));
@@ -496,6 +501,94 @@ void test_zip_archive() {
         // Bomb cap
         TEST_CHECK(zr->extract("data.bin", InflateOptions{.max_output_bytes = 100u}).error().code ==
                    ErrorCode::OutOfRange);
+
+        // Zero-allocation extract_into
+        Array<u8> into_buf(f2_bin.size());
+        auto into_n = zr->extract_into(2u, into_buf);
+        TEST_CHECK(into_n.is_ok() && *into_n == f2_bin.size() && into_buf == f2_bin);
+        TEST_CHECK(zr->extract_into(2u, MutByteRef(into_buf).slice(0u, 10u)).error().code == ErrorCode::OutOfRange);
+    }
+
+    // End-to-end zip_extract_all_to_dir (disk path, ByteRef, parallel multi-file, Zip-Slip, symlink escape, caps)
+    auto tmp_root = fs_create_temp_dir("keel_zip_test_");
+    TEST_CHECK(tmp_root.is_ok());
+    if (tmp_root.is_ok()) {
+        const String zip_disk_path = path_join(*tmp_root, "sample.zip");
+        const String out_dir_1 = path_join(*tmp_root, "out_disk");
+        TEST_CHECK(fs_write_file(zip_disk_path, archive).is_ok());
+
+        // 1. Extract from .zip path on disk
+        TEST_CHECK(zip_extract_all_to_dir(zip_disk_path, out_dir_1).is_ok());
+        TEST_CHECK(fs_is_dir(path_join(out_dir_1, "dir")));
+        auto disk_f1 = fs_read_text(path_join(out_dir_1, "dir/hello.txt"));
+        TEST_CHECK(disk_f1.is_ok() && disk_f1->as_ref() == f1_text);
+        auto disk_f2 = fs_read_file(path_join(out_dir_1, "data.bin"));
+        TEST_CHECK(disk_f2.is_ok() && *disk_f2 == f2_bin);
+        auto disk_f3 = fs_read_file(path_join(out_dir_1, "empty.txt"));
+        TEST_CHECK(disk_f3.is_ok() && disk_f3->empty());
+
+        // 2. overwrite = false must reject existing target files, overwrite = true must succeed
+        TEST_CHECK(zip_extract_all_to_dir(archive.as_ref(), out_dir_1, ZipExtractOptions{.overwrite = false})
+                       .code == ErrorCode::AlreadyExists);
+        TEST_CHECK(zip_extract_all_to_dir(archive.as_ref(), out_dir_1,
+                                          ZipExtractOptions{.overwrite = true, .atomic_writes = true})
+                       .is_ok());
+
+        // 3. Cumulative max_total_bytes and max_entries bomb caps
+        const String out_bomb = path_join(*tmp_root, "out_bomb");
+        TEST_CHECK(zip_extract_all_to_dir(archive.as_ref(), out_bomb, ZipExtractOptions{.max_total_bytes = 1024u})
+                       .code == ErrorCode::OutOfRange);
+        TEST_CHECK(zip_extract_all_to_dir(archive.as_ref(), out_bomb, ZipExtractOptions{.max_entries = 2u})
+                       .code == ErrorCode::OutOfRange);
+
+        // 4. Zip-Slip path traversal rejection (../outside.txt must never be written)
+        {
+            ZipWriter evil_zw;
+            const u8 payload_b[] = {'p', 'w', 'n'};
+            TEST_CHECK(evil_zw.add_file("../outside.txt", ByteRef(payload_b, 3u), 0).is_ok());
+            Array<u8> evil_zip = evil_zw.finish();
+            const String slip_sub = path_join(*tmp_root, "slip_target");
+            TEST_CHECK(zip_extract_all_to_dir(evil_zip.as_ref(), slip_sub).code == ErrorCode::InvalidData);
+            TEST_CHECK(!fs_exists(path_join(*tmp_root, "outside.txt")));
+        }
+
+        // 5. Symlink directory escape rejection (dest_dir/dir -> outside_secret)
+        {
+            const String secret_dir = path_join(*tmp_root, "outside_secret");
+            const String sym_dest = path_join(*tmp_root, "sym_dest");
+            TEST_CHECK(fs_create_dirs(secret_dir).is_ok());
+            TEST_CHECK(fs_create_dirs(sym_dest).is_ok());
+            const Error sym_ec = fs_create_symlink(secret_dir, path_join(sym_dest, "dir"));
+            if (sym_ec.is_ok()) {
+                TEST_CHECK(zip_extract_all_to_dir(archive.as_ref(), sym_dest).code == ErrorCode::InvalidData);
+                TEST_CHECK(!fs_exists(path_join(secret_dir, "hello.txt")));
+            }
+        }
+
+        // 6. Parallel multi-file extraction (>= 24 files, > 384 KiB total)
+        {
+            ZipWriter par_zw;
+            constexpr usize kCount = 24u;
+            constexpr usize kPerFile = 20000u;
+            for (usize i = 0u; i < kCount; ++i) {
+                Array<u8> content(kPerFile);
+                for (usize k = 0u; k < kPerFile; ++k) {
+                    content[k] = as<u8>((k * 13u + i * 37u) & 0xFFu);
+                }
+                const auto name = format_fixed<48>("mod_{}/sub_{}/item_{}.bin", i % 3u, i % 5u, i);
+                TEST_CHECK(par_zw.add_file(name.as_ref(), content, (i % 2u == 0u) ? 6 : 1).is_ok());
+            }
+            Array<u8> par_zip = par_zw.finish();
+            const String par_out = path_join(*tmp_root, "par_out");
+            TEST_CHECK(zip_extract_all_to_dir(par_zip.as_ref(), par_out, ZipExtractOptions{.parallel = true}).is_ok());
+            for (usize i = 0u; i < kCount; ++i) {
+                const auto name = format_fixed<48>("mod_{}/sub_{}/item_{}.bin", i % 3u, i % 5u, i);
+                auto got = fs_read_file(path_join(par_out, name.as_ref()));
+                TEST_CHECK(got.is_ok() && got->size() == kPerFile && (*got)[123u] == as<u8>((123u * 13u + i * 37u) & 0xFFu));
+            }
+        }
+
+        (void)fs_remove_all(*tmp_root);
     }
 
     // Corrupted payload CRC must fail extraction

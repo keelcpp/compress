@@ -1,7 +1,10 @@
 #include "keel/compress/gzip.h"
 
+#include "compress_simd.h"
 #include "keel/arena.h"
+#include "keel/bits.h"
 #include "keel/compress/checksum.h"
+#include "keel/memory.h"
 
 namespace keel::compress {
 
@@ -199,10 +202,19 @@ Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts, Alloc
 
     Allocator* dst_alloc = alloc ? alloc : default_allocator();
     Array<u8> out(dst_alloc);
-    if (opts.expected_size_hint > 0u) {
+
+    InflateOptions effective_opts = opts;
+    if (effective_opts.expected_size_hint == 0u && src.size() >= 18u) {
+        // Peek trailing GZIP ISIZE trailer for single-member fast preallocation
+        const usize isize_hint = as<usize>(read_le32(src.data() + src.size() - 4u));
+        if (isize_hint > 0u && isize_hint <= 16ULL * 1024u * 1024u && isize_hint <= src.size() * 64u) {
+            effective_opts.expected_size_hint = isize_hint;
+        }
+    }
+    if (effective_opts.expected_size_hint > 0u) {
         constexpr usize kMaxReserve = 16ULL * 1024u * 1024u;
-        usize cap = keel::min(opts.expected_size_hint, kMaxReserve);
-        if (opts.max_output_bytes > 0u) cap = keel::min(cap, opts.max_output_bytes);
+        usize cap = keel::min(effective_opts.expected_size_hint, kMaxReserve);
+        if (effective_opts.max_output_bytes > 0u) cap = keel::min(cap, effective_opts.max_output_bytes);
         out.reserve(cap);
     }
 
@@ -214,7 +226,7 @@ Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts, Alloc
             return ErrorCode::EndOfFile;
         }
 
-        InflateOptions member_opts = opts;
+        InflateOptions member_opts = effective_opts;
         if (opts.max_output_bytes > 0u) {
             if (out.size() > opts.max_output_bytes) [[unlikely]] return ErrorCode::OutOfRange;
             member_opts.max_output_bytes = opts.max_output_bytes - out.size();
@@ -277,18 +289,52 @@ Result<Array<u8>> gzip_decompress(ByteRef src, const InflateOptions& opts, Alloc
 }
 
 Result<usize> gzip_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
-    ArenaTemp scratch = get_scratch(scratch_alloc);
-    InflateOptions opts{};
-    opts.expected_size_hint = dst.size();
-    opts.max_output_bytes = dst.empty() ? 1u : dst.size();
-    KEEL_TRY_ASSIGN(Array<u8> dec, gzip_decompress(src, opts, scratch.allocator()));
-    if (dec.size() > dst.size()) [[unlikely]] {
-        return ErrorCode::OutOfRange;
+    if (src.empty()) [[unlikely]] {
+        return ErrorCode::EndOfFile;
     }
-    if (!dec.empty()) {
-        mem_copy(dst.data(), dec.data(), dec.size());
+
+    u8* const out_base = dst.data();
+    const usize dst_cap = dst.size();
+    usize wp = 0u;
+    usize pos = 0u;
+
+    while (pos < src.size()) {
+        const ByteRef rem = src.slice(pos);
+        KEEL_TRY_ASSIGN(const usize hdr_len, parse_gzip_header_impl(rem, nullptr, scratch_alloc));
+        if (rem.size() < hdr_len + 8u) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+
+        usize member_written = 0u;
+        usize member_consumed = 0u;
+        const ErrorCode ec = detail::inflate_raw_into_fast(
+            rem.slice(hdr_len),
+            out_base + wp,
+            dst_cap - wp,
+            &member_written,
+            &member_consumed,
+            scratch_alloc);
+        if (ec != ErrorCode::Ok) [[unlikely]] {
+            return ec;
+        }
+
+        const usize tr_off = hdr_len + member_consumed;
+        if (rem.size() - tr_off < 8u) [[unlikely]] {
+            return ErrorCode::EndOfFile;
+        }
+        const u32 exp_crc = read_le32(rem.data() + tr_off);
+        const u32 exp_isize = read_le32(rem.data() + tr_off + 4u);
+        const u32 act_crc = crc32(ByteRef(out_base + wp, member_written));
+        const u32 act_isize = as<u32>(as<u64>(member_written) & 0xFFFFFFFFull);
+        if (exp_crc != act_crc || exp_isize != act_isize) [[unlikely]] {
+            return ErrorCode::InvalidData;
+        }
+
+        wp += member_written;
+        pos += tr_off + 8u;
     }
-    return dec.size();
+
+    return wp;
 }
 
 } // namespace keel::compress

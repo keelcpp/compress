@@ -2,6 +2,9 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(keel)
+if(@KEEL_COMPRESS_WITH_HIGHWAY@)
+    find_dependency(hwy)
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/keel_compressTargets.cmake")
 if(TARGET keel::keel_compress AND NOT TARGET keel::compress)
