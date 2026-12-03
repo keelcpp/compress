@@ -350,8 +350,32 @@ constexpr VpclmulConsts kVpclmulCastagnoli{
     0x0000000105EC76F1ULL,
 };
 
+[[nodiscard]] inline bool query_x86_vpclmul() noexcept {
+    if (!sys_cpu_features().avx2) return false;
+    u32 max_leaf = 0u;
+    u32 ebx0 = 0u;
+    u32 ecx0 = 0u;
+    u32 edx0 = 0u;
+    __asm__ volatile("cpuid" : "=a"(max_leaf), "=b"(ebx0), "=c"(ecx0), "=d"(edx0) : "a"(0u), "c"(0u));
+    if (max_leaf < 7u) return false;
+
+    u32 eax1 = 0u;
+    u32 ebx1 = 0u;
+    u32 ecx1 = 0u;
+    u32 edx1 = 0u;
+    __asm__ volatile("cpuid" : "=a"(eax1), "=b"(ebx1), "=c"(ecx1), "=d"(edx1) : "a"(1u), "c"(0u));
+    if ((ecx1 & (1u << 1u)) == 0u) return false; // PCLMULQDQ
+
+    u32 eax7 = 0u;
+    u32 ebx7 = 0u;
+    u32 ecx7 = 0u;
+    u32 edx7 = 0u;
+    __asm__ volatile("cpuid" : "=a"(eax7), "=b"(ebx7), "=c"(ecx7), "=d"(edx7) : "a"(7u), "c"(0u));
+    return (ecx7 & (1u << 10u)) != 0u; // VPCLMULQDQ
+}
+
 [[nodiscard]] inline bool has_avx2_vpclmul() noexcept {
-    static const bool kSupported = sys_cpu_features().avx2 && (__builtin_cpu_supports("vpclmulqdq") != 0);
+    static const bool kSupported = query_x86_vpclmul();
     return kSupported;
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(keel_compress VERSION 1.1.1 LANGUAGES CXX)
+project(keel_compress VERSION 1.1.2 LANGUAGES CXX)
 
 option(KEEL_COMPRESS_WITH_HIGHWAY "Enable Google Highway SIMD acceleration in keel_compress" ON)
 option(KEEL_COMPRESS_NO_EXCEPTIONS_RTTI "Compile keel_compress without C++ exceptions and RTTI" OFF)
@@ -21,7 +21,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        66383c8534eedeca2f82d1bf4d12b3b0bbcc12b1
+        GIT_TAG        4083137de49183ec5ba9893490fcb6911f28702d
     )
     FetchContent_MakeAvailable(keel)
 endif()
