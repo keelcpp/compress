@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:MSBUILDDISABLENODEREUSE = '1'
 
 $RepoRoot      = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $RepoName      = [System.IO.Path]::GetFileName($RepoRoot)
@@ -92,9 +93,9 @@ if (-not $DbReady) {
 
     # 2. Generate clean trace script that rebuilds ONLY this repository's own targets
     $TraceBat = Join-Path $BuildRoot 'trace_build.cmd'
-    $BatLines = @('@echo off', 'setlocal')
+    $BatLines = @('@echo off', 'setlocal', 'set MSBUILDDISABLENODEREUSE=1')
     foreach ($t in $OwnTargets) {
-        $BatLines += ('cmake --build "{0}" --config Release --target {1} -- /t:Rebuild /p:BuildProjectReferences=false /m /nologo /v:minimal' -f $CmakeBuildDir, $t)
+        $BatLines += ('cmake --build "{0}" --config Release --target {1} -- /t:Rebuild /p:BuildProjectReferences=false /m /nr:false /nologo /v:minimal' -f $CmakeBuildDir, $t)
         $BatLines += 'if errorlevel 1 exit /b %errorlevel%'
     }
     Set-Content -Path $TraceBat -Value ($BatLines -join "`r`n") -Encoding ASCII
