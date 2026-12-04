@@ -2,6 +2,12 @@
 
 Zero-dependency C++20 compression, checksum, and archive library built on [`keelcpp/keel`](https://github.com/keelcpp/keel) (`0BSD`, Windows / Linux / WASM, `-fno-exceptions -fno-rtti`, verified under MSVC AddressSanitizer, Clang 19, and cross-checked against Python `zlib`, `gzip`, `zipfile`, and the LZ4 Frame v1.6.4 specification).
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 ## Modules
 
 - `keel/compress/checksum.h` — slicing-by-8 IEEE 802.3 **CRC-32** & Castagnoli **CRC-32C** (with `combine`), RFC 1950 **Adler-32** (with `combine`), and official streaming/one-shot **xxHash32** & **xxHash64**.
