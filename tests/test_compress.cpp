@@ -588,7 +588,7 @@ void test_zip_archive() {
             }
         }
 
-        (void)fs_remove_all(*tmp_root);
+        keel::discard(fs_remove_all(*tmp_root));
     }
 
     // Corrupted payload CRC must fail extraction
@@ -642,15 +642,15 @@ void test_safety_and_fuzz_resilience() {
             rng = rng * 1664525u + 1013904223u;
             junk[i] = as<u8>(rng >> 24u);
         }
-        (void)inflate_raw(junk, cap);
-        (void)zlib_decompress(junk, cap);
-        (void)gzip_decompress(junk, cap);
-        (void)lz4_decompress_block(junk, cap.max_output_bytes);
-        (void)lz4_frame_decompress(junk, cap);
+        keel::discard(inflate_raw(junk, cap));
+        keel::discard(zlib_decompress(junk, cap));
+        keel::discard(gzip_decompress(junk, cap));
+        keel::discard(lz4_decompress_block(junk, cap.max_output_bytes));
+        keel::discard(lz4_frame_decompress(junk, cap));
         auto zr = ZipReader::open(junk);
         if (zr.is_ok()) {
             for (usize e = 0u; e < zr->entry_count(); ++e) {
-                (void)zr->extract(e, cap);
+                keel::discard(zr->extract(e, cap));
             }
         }
     }

@@ -507,7 +507,7 @@ int main() {
             if (sys.z_compress2) {
                 z_enc = measure_mb_per_sec(src.size(), kMinBenchNs, [&]() {
                     ZlibULong dlen = as<ZlibULong>(z_buf.size());
-                    (void)sys.z_compress2(z_buf.data(), &dlen, src.data(), as<ZlibULong>(src.size()), lvl);
+                    keel::discard(sys.z_compress2(z_buf.data(), &dlen, src.data(), as<ZlibULong>(src.size()), lvl));
                     z_sz = as<usize>(dlen);
                     g_sink = z_sz;
                 });
@@ -547,7 +547,7 @@ int main() {
             if (sys.z_uncompress) {
                 z_dec = measure_mb_per_sec(src.size(), kMinBenchNs, [&]() {
                     ZlibULong dlen = as<ZlibULong>(dec_out.size());
-                    (void)sys.z_uncompress(dec_out.data(), &dlen, k_zcomp.data(), as<ZlibULong>(k_zcomp.size()));
+                    keel::discard(sys.z_uncompress(dec_out.data(), &dlen, k_zcomp.data(), as<ZlibULong>(k_zcomp.size())));
                     g_sink = as<u64>(dlen);
                 });
             }
@@ -555,8 +555,8 @@ int main() {
             if (ld_decomp && sys.ld_zlib_decompress) {
                 ld_dec = measure_mb_per_sec(src.size(), kMinBenchNs, [&]() {
                     usize actual = 0u;
-                    (void)sys.ld_zlib_decompress(ld_decomp, k_zcomp.data(), k_zcomp.size(),
-                                                 dec_out.data(), dec_out.size(), &actual);
+                    keel::discard(sys.ld_zlib_decompress(ld_decomp, k_zcomp.data(), k_zcomp.size(),
+                                                          dec_out.data(), dec_out.size(), &actual));
                     g_sink = actual;
                 });
             }
@@ -595,8 +595,8 @@ int main() {
         if (ld_decomp && sys.ld_gzip_decompress) {
             ld_gz_dec = measure_mb_per_sec(kSize, kMinBenchNs, [&]() {
                 usize actual = 0u;
-                (void)sys.ld_gzip_decompress(ld_decomp, k_gz.data(), k_gz.size(),
-                                             dec_out.data(), dec_out.size(), &actual);
+                keel::discard(sys.ld_gzip_decompress(ld_decomp, k_gz.data(), k_gz.size(),
+                                                     dec_out.data(), dec_out.size(), &actual));
                 g_sink = actual;
             });
         }
@@ -624,7 +624,7 @@ int main() {
                 const ByteRef slice = ((i & 1u) == 0u)
                     ? json_data.slice((i * 16384u) % (kSize - kFileSize), kFileSize)
                     : bin_data.slice((i * 16384u) % (kSize - kFileSize), kFileSize);
-                (void)zw.add_file(name.as_ref(), slice, 6);
+                keel::discard(zw.add_file(name.as_ref(), slice, 6));
             }
             zip_bytes = zw.finish();
             g_sink = zip_bytes.size();
@@ -647,18 +647,18 @@ int main() {
             const f64 zip_dir_st_mbs = measure_mb_per_sec(kTotalZipRaw, kMinBenchNs, [&]() {
                 ZipExtractOptions zopts{};
                 zopts.parallel = false;
-                (void)zip_extract_all_to_dir(zip_bytes.as_ref(), *tmp_dir, zopts);
+                keel::discard(zip_extract_all_to_dir(zip_bytes.as_ref(), *tmp_dir, zopts));
             });
             print_row("zip_extract_all_to_dir (1T)", zip_dir_st_mbs, "", 0.0);
 
             const f64 zip_dir_mt_mbs = measure_mb_per_sec(kTotalZipRaw, kMinBenchNs, [&]() {
                 ZipExtractOptions zopts{};
                 zopts.parallel = true;
-                (void)zip_extract_all_to_dir(zip_bytes.as_ref(), *tmp_dir, zopts);
+                keel::discard(zip_extract_all_to_dir(zip_bytes.as_ref(), *tmp_dir, zopts));
             });
             print_row("zip_extract_all_to_dir (MT)", zip_dir_mt_mbs, "1T", zip_dir_st_mbs);
 
-            (void)fs_remove_all(*tmp_dir);
+            keel::discard(fs_remove_all(*tmp_dir));
         }
     }
 

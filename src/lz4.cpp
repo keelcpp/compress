@@ -939,7 +939,7 @@ Result<Array<u8>> lz4_frame_decompress(ByteRef src, const InflateOptions& opts, 
 }
 
 Result<usize> lz4_frame_decompress_into(ByteRef src, MutByteRef dst, Allocator* scratch_alloc) {
-    (void)scratch_alloc;
+    keel::unused(scratch_alloc);
     if (src.size() < 4u) [[unlikely]] {
         return ErrorCode::EndOfFile;
     }
