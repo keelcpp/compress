@@ -276,14 +276,15 @@ void test_gzip_rfc1952() {
     ArrayRef<u8> b2(reinterpret_cast<const u8*>(s2.data()), s2.size());
 
     const u8 extra_bytes[] = {'K', 'L', 0x02u, 0x00u, 0xCAu, 0xFEu};
-    GzipOptions gopts{};
-    gopts.level = 6;
-    gopts.mtime = 1700000000u;
-    gopts.os = 3u;
-    gopts.filename = "report.txt";
-    gopts.comment = "keel::compress gzip test";
-    gopts.extra = ArrayRef<u8>(extra_bytes, sizeof(extra_bytes));
-    gopts.write_header_crc = true;
+    const GzipOptions gopts{
+        .level = 6,
+        .mtime = 1700000000u,
+        .os = 3u,
+        .filename = "report.txt",
+        .comment = "keel::compress gzip test",
+        .extra = ArrayRef<u8>(extra_bytes, sizeof(extra_bytes)),
+        .write_header_crc = true,
+    };
 
     Array<u8> gz1 = gzip_compress(b1, gopts);
     auto hdr = gzip_peek_header(gz1);
@@ -379,11 +380,12 @@ void test_lz4_block_and_frame() {
 
     // LZ4 Frame across block sizes & checksum combinations
     for (Lz4BlockSize bs : {Lz4BlockSize::Max64KB, Lz4BlockSize::Max256KB, Lz4BlockSize::Max4MB}) {
-        Lz4FrameOptions fopts{};
-        fopts.block_size = bs;
-        fopts.block_checksum = (bs == Lz4BlockSize::Max64KB);
-        fopts.content_checksum = true;
-        fopts.write_content_size = (bs != Lz4BlockSize::Max256KB);
+        const Lz4FrameOptions fopts{
+            .block_size = bs,
+            .content_checksum = true,
+            .block_checksum = (bs == Lz4BlockSize::Max64KB),
+            .write_content_size = (bs != Lz4BlockSize::Max256KB),
+        };
 
         Array<u8> fr = lz4_frame_compress(big, fopts);
         auto fr_dec = lz4_frame_decompress(fr);
