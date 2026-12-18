@@ -21,7 +21,7 @@ namespace keel::compress::detail {
 [[nodiscard]] inline bool cpu_has_x86_avx2_bmi2() noexcept {
 #if KEEL_COMPRESS_HAS_X86_AVX2_BMI2_DISPATCH && defined(KEEL_COMPRESS_WITH_HIGHWAY)
     const CpuFeatures& f = sys_cpu_features();
-    return f.avx2 && f.bmi1 && f.bmi2 && f.lzcnt;
+    return f.x86.avx2 && f.x86.bmi1 && f.x86.bmi2 && f.x86.lzcnt;
 #else
     return false;
 #endif

@@ -8,7 +8,7 @@ option(KEEL_COMPRESS_BUILD_TESTS "Build keel_compress unit tests and header puri
 option(KEEL_COMPRESS_BUILD_BENCHMARKS "Build keel_compress benchmarks against system libraries" ${PROJECT_IS_TOP_LEVEL})
 
 if(NOT TARGET keel::keel)
-    find_package(keel QUIET CONFIG)
+    find_package(keel 1.6.0 QUIET CONFIG)
 endif()
 if(NOT TARGET keel::keel)
     include(FetchContent)
@@ -21,7 +21,7 @@ if(NOT TARGET keel::keel)
     FetchContent_Declare(
         keel
         GIT_REPOSITORY https://github.com/keelcpp/keel.git
-        GIT_TAG        db60e336f83ea45ff9e6c70bf604c9810551119a
+        GIT_TAG        765ce123f5bf50a346e8f08ea81cf303f4409712
     )
     FetchContent_MakeAvailable(keel)
 endif()

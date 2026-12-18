@@ -279,7 +279,7 @@ int main() {
     keel::println("keel::compress Benchmark Suite");
     keel::println("CPU: {} ({} physical / {} logical cores, max SIMD = {} B, AVX2={}, AVX512={})",
                   brand, topo.physical_cores, topo.logical_cores, feat.max_simd_bytes,
-                  feat.avx2 ? "yes" : "no", feat.avx512f ? "yes" : "no");
+                  feat.x86.avx2 ? "yes" : "no", feat.x86.avx512f ? "yes" : "no");
     keel::println("Reference libs loaded: zlib={} | libdeflate={} | liblz4={} | libxxhash={}",
                   sys.zlib.is_open() ? "yes" : "no",
                   sys.deflate.is_open() ? "yes" : "no",
