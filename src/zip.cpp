@@ -24,7 +24,7 @@ constexpr u32 kSigZip64Locator = 0x07064B50u;
 constexpr u16 kFlagEncrypted = 1u << 0u;
 constexpr u16 kFlagUtf8 = 1u << 11u;
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(KEEL_FREESTANDING)
 constexpr bool kZipWin32Reader = true;
 #else
 constexpr bool kZipWin32Reader = false;
