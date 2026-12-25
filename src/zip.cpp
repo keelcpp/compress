@@ -562,9 +562,6 @@ Error ZipReader::extract_to_file(usize index, StringRef dest_path, const ZipExtr
                 usize wp = 0u;
                 const ErrorCode ec = [&]() -> ErrorCode {
                     // Enforce exact upper bound `uncomp_len` while giving 280B physical slack for fast loop!
-                    InflateOptions io{};
-                    io.expected_size_hint = uncomp_len;
-                    io.max_output_bytes = (uncomp_len == 0u) ? 0u : uncomp_len;
                     if (uncomp_len == 0u) {
                         return detail::inflate_raw_into_fast(payload, dst_ptr, 0u, &wp, nullptr, scratch.allocator());
                     }
